@@ -8,3 +8,5 @@ dist/
 !tests/fixtures/**/dist/
 .quality/
 .worktrees/
+mutants/
+reports/mutation/
