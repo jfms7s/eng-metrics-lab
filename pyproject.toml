@@ -11,7 +11,7 @@ requires-python = ">=3.11"
 dependencies = ["pyyaml", "psycopg[binary]>=3.2", "requests>=2.32"]
 
 [project.optional-dependencies]
-dev = ["pytest", "pytest-cov", "ruff", "responses", "vulture==2.16", "deptry==0.25.1"]
+dev = ["pytest", "pytest-cov", "ruff", "responses", "vulture==2.16", "deptry==0.25.1", "mutmut==3.10.0"]
 
 [project.scripts]
 quality-report = "quality_report.cli:main"
@@ -29,6 +29,20 @@ markers = [
     "db: needs a running Postgres",
 ]
 
+[tool.mutmut]
+# The report's analysis (quality_report) and the collector (GitHub artifacts, hotspots, the
+# collect loop in collector/main.py). Left out: quality_report/cli.py, the `quality-report`
+# entry point (argparse and the subcommands' wiring), and collector/migrate.py, whose only tests
+# need a Postgres (the db marker, deselected below), so all its mutants would be untested.
+source_paths = ["quality_report", "collector"]
+do_not_mutate = ["quality_report/cli.py", "collector/migrate.py"]
+# As in CI's test job: the tools tests need jscpd, lizard and the like, the db tests a Postgres.
+pytest_add_cli_args = ["-m", "not tools and not db"]
+
 [tool.ruff]
 target-version = "py311"
 extend-exclude = ["tests/fixtures"]
+
+[tool.deptry.per_rule_ignores]
+# mutmut is a command-line tool (scheduled mutation run), never imported.
+DEP002 = ["mutmut"]
