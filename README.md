@@ -42,3 +42,21 @@ uv venv --python 3.11 .venv
 uv pip install -e '.[dev]'
 .venv/bin/pytest -m "not tools and not db"
 ```
+
+## Mutation testing
+
+[mutmut](https://github.com/boxed/mutmut) 3.10.0 (in the `dev` extra) mutates the library code and runs the tests against each mutant:
+
+```bash
+TMPDIR=$HOME/.cache/mutation-tmp bash scripts/ci/mutation.sh   # full run + score check, about 5 minutes
+bash scripts/ci/mutation.sh 'collector.github.*'                # only the mutants matching a glob
+.venv/bin/mutmut show <mutant name>                             # one mutant's diff
+.venv/bin/mutmut browse                                         # inspect results interactively
+```
+
+- **Scope** (`[tool.mutmut]` in `pyproject.toml`): `quality_report/` and `collector/`, except `quality_report/cli.py` (the `quality-report` entry point: argparse and the subcommands' wiring) and `collector/migrate.py` (its only tests need a Postgres). `collector/main.py` stays in, as it holds the collect loop and the trust checks; its argument parser shows up among the survivors. `action/` is a composite action (YAML), not Python.
+- **Tests:** the suite CI's test job runs, `-m "not tools and not db"`. The tests fake GitHub with `responses`, clone only local paths and replace the database connection, and the script unsets `GITHUB_TOKEN` and every `QUALITY_*` variable, so no mutant reaches GitHub or a database (a local run without network access logged no connection attempt).
+- **Baseline (2026-12-06):** 4533 mutants, 3705 killed, 12 timeouts, 774 survived, 42 with no tests, score **82.0%** = (killed + timeout + suspicious + segfault) / (those + survived + no tests); under 5 minutes locally with 2 workers. The 42 untested mutants are `report.run_and_print` (only called by the CLI), `store.insert_report` and `hotspots.store_hotspots` (db tests only). The score is a lower bound: the `tools` and `db` tests are left out of the run, and they kill some survivors (in `measure_repo`, `run_lizard`, `run_jscpd`, `parse_log`, `report_row` and the like). Confirm a survivor against those tests before writing a test for it.
+- **Threshold:** 77 (`MUTATION_THRESHOLD` in `scripts/ci/mutation.sh`); the run fails below it.
+- **CI:** `.github/workflows/mutation.yml`, weekly (`27 3 * * 3`) and on manual dispatch, never on a push or pull request (mutmut has no diff mode) and not a required check. It uploads the `mutation-report` artifact (`mutmut-cicd-stats.json`, `mutmut-results.txt`) for 14 days. Locally the report lands in `reports/mutation/` and the mutated tree in `mutants/`; both are git-ignored.
+- **Equivalent mutants:** when a surviving mutant cannot change behaviour, mark the line with `# pragma: no mutate` and a reason, e.g. `_check_trusted(repo, artifact)  # pragma: no mutate: repo is unused without a report` (`# pragma: no mutate block` on a `def` skips the whole function).
