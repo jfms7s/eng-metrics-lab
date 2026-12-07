@@ -724,4 +724,147 @@ def test_main_collect_continues_after_corrupt_deflate_artifact(
     captured = capsys.readouterr()
     assert f"{REPO} inserted=0 skipped=0 rejected=0 failed=1" in captured.out
     assert "other inserted=1 skipped=0 rejected=0 failed=0" in captured.out
-    assert "artifact 1 failed (BadReportError)" in captured.err
+    assert "artifact 1 failed (BadReportError: artifact 1 is not a readable zip" in (
+        captured.err
+    )
+
+
+# --- one bad artifact must not end the run (review 2026-12-07, round 2) ---
+
+
+def _compressed_zip(report: dict, method: int, corrupt: bool) -> bytes:
+    """A zip whose report.json uses `method`; `corrupt` overwrites the compressed stream."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", method) as z:
+        z.writestr("report.json", json.dumps(report))
+    body = bytearray(buf.getvalue())
+    if corrupt:
+        name_len, extra_len = struct.unpack_from("<HH", body, 26)
+        start = _LOCAL_HEADER + name_len + extra_len
+        size = struct.unpack_from("<I", body, 18)[0]
+        body[start : start + size] = bytes(size)
+    return bytes(body)
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+@pytest.mark.parametrize("method", [zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA])
+@responses.activate
+def test_report_not_stored_or_deflated_raises_bad_report_error(method, corrupt, sample):
+    add_zip(9, _compressed_zip(sample, method, corrupt))
+    with pytest.raises(BadReportError, match="artifact 9"):
+        download_report(session(), OWNER, REPO, 9)
+
+
+@responses.activate
+def test_stored_report_is_accepted(sample):
+    add_zip(9, _compressed_zip(sample, zipfile.ZIP_STORED, corrupt=False))
+    assert download_report(session(), OWNER, REPO, 9) == sample
+
+
+@responses.activate
+def test_deeply_nested_report_raises_bad_report_error():
+    add_zip(9, zip_bytes(raw=b"[" * 200_000))
+    with pytest.raises(BadReportError, match="not valid JSON"):
+        download_report(session(), OWNER, REPO, 9)
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        "ci",
+        "size",
+        "duplication",
+        "dead_code",
+        "complexity",
+        "cognitive",
+        "coverage",
+        "test_gap",
+        "ratchet",
+    ],
+)
+@pytest.mark.parametrize("value", [[1], "x", 3, []])
+@responses.activate
+def test_report_with_non_object_section_raises_bad_report_error(section, value, sample):
+    add_zip(9, zip_bytes({**sample, section: value}))
+    with pytest.raises(BadReportError, match=f"{section} is not a JSON object"):
+        download_report(session(), OWNER, REPO, 9)
+
+
+@responses.activate
+def test_report_with_null_section_is_accepted(sample):
+    add_zip(9, zip_bytes({**sample, "cognitive": None}))
+    assert download_report(session(), OWNER, REPO, 9)["cognitive"] is None
+
+
+@responses.activate
+def test_main_collect_counts_non_object_section_as_failed(main_env, report, capsys):
+    url = f"https://api.github.com/repos/{OWNER}/{REPO}/actions/artifacts"
+    responses.add(responses.GET, url, json={"artifacts": [artifact(1, 0.1)]})
+    responses.add(
+        responses.GET,
+        f"{url}/1/zip",
+        body=zip_bytes({**report("c1"), "duplication": [1]}),
+    )
+    other = f"https://api.github.com/repos/{OWNER}/other/actions/artifacts"
+    responses.add(responses.GET, other, json={"artifacts": [artifact(2, 0.1)]})
+    responses.add(
+        responses.GET, f"{other}/2/zip", body=zip_bytes(report("c2", "other"))
+    )
+    assert main(["collect"]) == 1
+    captured = capsys.readouterr()
+    assert f"{REPO} inserted=0 skipped=0 rejected=0 failed=1" in captured.out
+    assert "other inserted=1 skipped=0 rejected=0 failed=0" in captured.out
+    assert "(BadReportError: report.json duplication is not a JSON object)" in (
+        captured.err
+    )
+
+
+class _Unforeseen(Exception):
+    pass
+
+
+@responses.activate
+def test_unforeseen_error_in_one_artifact_does_not_end_the_run(
+    main_env, monkeypatch, report, capsys
+):
+    seen = []
+
+    def flaky_insert(conn, rep):
+        seen.append(rep["commit"])
+        if rep["commit"] == "c1":
+            raise _Unforeseen("payload fragment")
+        return True
+
+    monkeypatch.setattr(cmain, "insert_report", flaky_insert)
+    url = f"https://api.github.com/repos/{OWNER}/{REPO}/actions/artifacts"
+    responses.add(
+        responses.GET,
+        url,
+        json={"artifacts": [artifact(1, 0.1, sha="c1"), artifact(3, 0.2, sha="c3")]},
+    )
+    responses.add(responses.GET, f"{url}/1/zip", body=zip_bytes(report("c1")))
+    responses.add(responses.GET, f"{url}/3/zip", body=zip_bytes(report("c3")))
+    other = f"https://api.github.com/repos/{OWNER}/other/actions/artifacts"
+    responses.add(responses.GET, other, json={"artifacts": [artifact(2, 0.1)]})
+    responses.add(
+        responses.GET, f"{other}/2/zip", body=zip_bytes(report("c2", "other"))
+    )
+    assert main(["collect"]) == 1
+    captured = capsys.readouterr()
+    assert seen == ["c1", "c3", "c2"]
+    assert f"{REPO} inserted=1 skipped=0 rejected=0 failed=1" in captured.out
+    assert "other inserted=1 skipped=0 rejected=0 failed=0" in captured.out
+    assert "artifact 1 failed (_Unforeseen)" in captured.err
+    assert "payload fragment" not in captured.err
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt, SystemExit])
+@responses.activate
+def test_interrupts_still_end_the_run(monkeypatch, stored, report, exc):
+    def interrupted(conn, rep):
+        raise exc
+
+    monkeypatch.setattr(cmain, "insert_report", interrupted)
+    _one_artifact(artifact(1, 0.1), zip_bytes(report("c1")))
+    with pytest.raises(exc):
+        collect(None, session(), OWNER, [REPO], since())

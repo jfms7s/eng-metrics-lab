@@ -15,6 +15,7 @@ import requests
 
 from collector.github import (
     Artifact,
+    BadReportError,
     CollectorError,
     download_report,
     list_report_artifacts,
@@ -83,6 +84,11 @@ def _collect_repo(
             warn(f"{repo}: artifact {artifact.id} failed ({_db_error(exc)})")
             stats.failed += 1
             continue
+        except BadReportError as exc:
+            # The collector writes these messages itself and never puts content in them.
+            warn(f"{repo}: artifact {artifact.id} failed (BadReportError: {exc})")
+            stats.failed += 1
+            continue
         except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
             # Message may carry a URL or payload fragment; keep to class (and status, if any).
             status = getattr(getattr(exc, "response", None), "status_code", None)
@@ -91,6 +97,11 @@ def _collect_repo(
                 + (f", HTTP {status}" if status else "")
                 + ")"
             )
+            stats.failed += 1
+            continue
+        except Exception as exc:  # noqa: BLE001 - deliberate per-artifact backstop
+            # Anything unforeseen fails this artifact only, never the remaining repos.
+            warn(f"{repo}: artifact {artifact.id} failed ({type(exc).__name__})")
             stats.failed += 1
             continue
         if stored:

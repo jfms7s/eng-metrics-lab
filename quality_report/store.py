@@ -48,6 +48,19 @@ _COLUMNS = (
     "raw",
 )
 
+# Top-level report keys report_row reads as objects; each must be a JSON object or null.
+SECTIONS = (
+    "ci",
+    "size",
+    "duplication",
+    "dead_code",
+    "complexity",
+    "cognitive",
+    "coverage",
+    "test_gap",
+    "ratchet",
+)
+
 _INSERT = (
     f"INSERT INTO quality_reports ({', '.join(_COLUMNS)}) "
     f"VALUES ({', '.join(f'%({c})s' for c in _COLUMNS)}) "

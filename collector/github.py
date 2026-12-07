@@ -13,6 +13,8 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
 
+from quality_report.store import SECTIONS
+
 API = "https://api.github.com"
 TIMEOUT = 30
 PER_PAGE = 100
@@ -29,6 +31,8 @@ _UNREADABLE_ZIP = (
     RuntimeError,
     EOFError,
 )
+# GitHub artifact zips use only these; other methods' decoders raise their own errors.
+_SUPPORTED_METHODS = (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
 RETRY = Retry(
     total=3,
     connect=3,
@@ -176,7 +180,12 @@ def download_report(
         resp.close()
     try:
         with zipfile.ZipFile(io.BytesIO(content)) as archive:
-            if archive.getinfo(REPORT_FILE).file_size > MAX_REPORT_BYTES:
+            info = archive.getinfo(REPORT_FILE)
+            if info.compress_type not in _SUPPORTED_METHODS:
+                raise BadReportError(
+                    f"artifact {artifact_id} uses an unsupported compression method"
+                )
+            if info.file_size > MAX_REPORT_BYTES:
                 raise BadReportError(f"{REPORT_FILE} exceeds the size limit")
             data = archive.read(REPORT_FILE)
     except _UNREADABLE_ZIP as exc:
@@ -188,8 +197,12 @@ def download_report(
         raise BadReportError(f"artifact has no {REPORT_FILE}") from None
     try:
         report = json.loads(data)
-    except ValueError:
+    except (ValueError, RecursionError):
+        # RecursionError: nesting deeper than the decoder's stack allows.
         raise BadReportError(f"{REPORT_FILE} is not valid JSON") from None
     if not isinstance(report, dict):
         raise BadReportError(f"{REPORT_FILE} is not a JSON object")
+    for section in SECTIONS:
+        if not isinstance(report.get(section), dict | None):
+            raise BadReportError(f"{REPORT_FILE} {section} is not a JSON object")
     return report
