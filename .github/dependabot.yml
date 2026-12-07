@@ -1,7 +1,9 @@
 # Weekly update PRs, one per ecosystem (each groups all its updates).
 version: 2
 updates:
-  # The Dockerfile's base images, pinned by digest.
+  # The Dockerfile's base images, pinned by digest. Tag bumps that would break the build
+  # (a new Python minor, which the Dockerfile's `python3.13 -m venv` names, or a new Node
+  # major) are ignored, so they don't hold back the grouped digest refresh; make those by hand.
   - package-ecosystem: docker
     directory: /
     schedule:
@@ -9,6 +11,11 @@ updates:
     groups:
       docker:
         patterns: ["*"]
+    ignore:
+      - dependency-name: "python"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "node"
+        update-types: ["version-update:semver-major"]
 
   # The image's Python lock, docker/requirements.txt, compiled by `uv pip compile` from
   # docker/requirements.in. The uv ecosystem reruns uv with the options in the lock's header

@@ -45,10 +45,10 @@ uv pip install -e '.[dev]'
 
 ## Image dependencies
 
-The image builds from locks, so a rebuild gets the same packages:
+The image pins what it can, so a rebuild gets the same base images and Python and npm packages. The Debian packages it installs with apt (git, ca-certificates, curl) are not pinned: they come from the current bookworm repositories and can change between rebuilds.
 
 - **Base images** are pinned by the digest of their multi-arch index (`image:tag@sha256:…`). Get a new one with `skopeo inspect --format '{{.Digest}}' docker://docker.io/library/<image>:<tag>`.
-- **Python packages** (quality-report's dependencies, lizard, vulture, deptry, setuptools to build the project) are listed in `docker/requirements.in` and locked with hashes in `docker/requirements.txt`, installed with `pip install --require-hashes`; quality-report itself goes in with `--no-deps`, and `pip check` fails the build if `pyproject.toml` needs a package the lock lacks. After changing `docker/requirements.in` or the dependencies in `pyproject.toml`, regenerate the lock:
+- **Python packages** (quality-report's dependencies, lizard, vulture, deptry, setuptools to build the project) are listed in `docker/requirements.in` and locked with hashes in `docker/requirements.txt`, installed with `pip install --require-hashes`; quality-report itself goes in with `--no-deps`, and `pip check` fails the build if `pyproject.toml` needs a package the lock lacks. `pip check` doesn't check extras, though: a lock that kept `psycopg` but lost `psycopg-binary` would pass it, and only the CI image job's tests, which import psycopg inside the image, would catch it. After changing `docker/requirements.in` or the dependencies in `pyproject.toml`, regenerate the lock:
 
   ```bash
   cd docker && uv pip compile --universal --python-version 3.13 --generate-hashes requirements.in -o requirements.txt

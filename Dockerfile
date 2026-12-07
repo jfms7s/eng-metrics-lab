@@ -3,9 +3,11 @@
 # workspace; the GitHub composite action passes --user itself.
 # The base is the official Python 3.13 image so vulture parses 3.12+ syntax (PEP 695
 # generics and the like); Node 22 for jscpd is copied in from the official Node image.
-# Reproducible: base images are pinned by digest (the multi-arch index; Dependabot bumps
-# them), Python packages come from docker/requirements.txt with hashes, and jscpd's npm
-# tree from docker/package-lock.json. The README says how to regenerate the locks.
+# Base images are pinned by digest (the multi-arch index; Dependabot bumps them), Python
+# packages come from docker/requirements.txt with hashes, and jscpd's npm tree from
+# docker/package-lock.json. The apt packages are not pinned: they come from the current
+# bookworm repositories and can change between rebuilds. The README says how to
+# regenerate the locks.
 FROM docker.io/library/node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS node
 
 FROM docker.io/library/node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS machete
@@ -40,8 +42,8 @@ RUN python3.13 -m venv /opt/venv \
     && rm /tmp/requirements.txt
 COPY . /src
 # The project itself: no dependencies (the lock has them; pip check fails the build if
-# pyproject.toml needs one the lock lacks) and no build isolation, so the build uses the
-# locked setuptools instead of fetching one.
+# pyproject.toml needs a package the lock lacks, though not a missing extra) and no build
+# isolation, so the build uses the locked setuptools instead of fetching one.
 RUN /opt/venv/bin/pip install --no-cache-dir --no-deps --no-build-isolation /src \
     && /opt/venv/bin/pip check \
     && rm -rf /src
