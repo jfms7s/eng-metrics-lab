@@ -22,7 +22,7 @@ runs:
         -e GITHUB_ACTIONS -e GITHUB_REPOSITORY -e GITHUB_REF_NAME -e GITHUB_HEAD_REF -e GITHUB_RUN_ID
         -e QUALITY_COMMIT="$HEAD_SHA" -e QUALITY_HOST_WORKSPACE="$WORKSPACE"
         "$IMAGE" quality-report run --out .quality/report.json
-    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       if: always()
       with:
         name: ${{ inputs.artifact-name }}
@@ -30,7 +30,7 @@ runs:
         # .quality/ is a hidden directory; upload-artifact >= 4.4 skips hidden files by default
         include-hidden-files: true
         retention-days: 30
-    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       if: always()
       with:
         name: ${{ inputs.artifact-name }}-details
