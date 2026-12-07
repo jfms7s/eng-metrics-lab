@@ -1,10 +1,17 @@
 name: release
 # Publishes ghcr.io/jfms7s/quality-report:X.Y.Z and :v0, which the quality-report action pulls by
 # default. Gates, all before the first push: tag equals the package version, the tagged commit is
-# on main, the full CI passes on it, the built image runs, and X.Y.Z is not already published.
+# on main, the full CI passes on it, the built image runs, X.Y.Z is not already published, and the
+# tag still points at the commit this run built. :v0 and the v0 git tag only move forward: they
+# follow X.Y.Z only when it is the highest v0.*.* release tag.
 on:
   push:
     tags: ["v*.*.*"]
+# One release at a time; a queued release waits rather than cancelling the running one. GitHub
+# keeps only the newest queued run, so push release tags one at a time.
+concurrency:
+  group: release
+  cancel-in-progress: false
 permissions: {}
 jobs:
   preflight:
@@ -41,6 +48,11 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
 
+  # Recovery after a partial publish: if :X.Y.Z was pushed and a later step failed, a re-run stops
+  # at the overwrite check and :v0 stays behind. Either release X.Y.Z+1, or finish by hand (only
+  # when X.Y.Z is the highest v0 release):
+  #   docker buildx imagetools create -t ghcr.io/jfms7s/quality-report:v0 ghcr.io/jfms7s/quality-report:X.Y.Z
+  #   git push -f origin 'vX.Y.Z^{commit}:refs/tags/v0'
   release:
     needs: [preflight, ci]
     runs-on: ubuntu-latest
@@ -68,6 +80,10 @@ jobs:
           docker run --rm "$IMAGE:$version" quality-report --help
           docker run --rm "$IMAGE:$version" lizard --version
           docker run --rm "$IMAGE:$version" jscpd --version
+          docker run --rm "$IMAGE:$version" vulture --version
+          docker run --rm "$IMAGE:$version" deptry --version
+          docker run --rm "$IMAGE:$version" cargo-machete --version
+          docker run --rm "$IMAGE:$version" git --version
       - name: Refuse to overwrite a published version
         run: |
           set -euo pipefail
@@ -83,18 +99,52 @@ jobs:
             exit 1
           fi
           echo "$IMAGE:$version is not published yet"
-      - name: Push
+      - name: Decide whether v0 moves
+        id: v0
+        run: |
+          set -euo pipefail
+          move=false
+          if [[ "$GITHUB_REF_NAME" =~ ^v0\.[0-9]+\.[0-9]+$ ]]; then
+            tags="$(git ls-remote --tags origin 'v0.*')"
+            highest="$(awk '{ sub("^refs/tags/", "", $2); print $2 }' <<<"$tags" \
+              | { grep -E '^v0\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -n 1)"
+            if [[ -z "$highest" ]]; then
+              echo "::error::no v0.*.* release tags on origin, not even $GITHUB_REF_NAME"
+              exit 1
+            fi
+            if [[ "$highest" == "$GITHUB_REF_NAME" ]]; then
+              move=true
+            else
+              echo "::notice::$highest is newer than $GITHUB_REF_NAME; leaving :v0 and the v0 tag alone"
+            fi
+          fi
+          echo "move=$move" >>"$GITHUB_OUTPUT"
+      - name: Tag must still point at this commit
+        run: |
+          set -euo pipefail
+          ref="refs/tags/$GITHUB_REF_NAME"
+          refs="$(git ls-remote origin "$ref" "$ref^{}")"
+          # An annotated tag lists its peeled commit as "<ref>^{}"; that line wins when present.
+          peeled="$(awk -v r="$ref^{}" '$2 == r { print $1 }' <<<"$refs")"
+          direct="$(awk -v r="$ref" '$2 == r { print $1 }' <<<"$refs")"
+          remote="${peeled:-$direct}"
+          if [[ "$remote" != "$GITHUB_SHA" ]]; then
+            echo "::error::$GITHUB_REF_NAME now points at '${remote:-nothing}', not $GITHUB_SHA; not publishing"
+            exit 1
+          fi
+      - name: Push X.Y.Z
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
           docker push "$IMAGE:$version"
-          if [[ "$GITHUB_REF_NAME" =~ ^v0\.[0-9]+\.[0-9]+$ ]]; then
-            docker push "$IMAGE:v0"
-          fi
-      - name: Move the v0 tag to this release
+      - name: Push v0
+        if: steps.v0.outputs.move == 'true'
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_REF_NAME" =~ ^v0\.[0-9]+\.[0-9]+$ ]]; then
-            git tag -f v0
-            git push -f origin v0
-          fi
+          docker push "$IMAGE:v0"
+      - name: Move the v0 tag to this release
+        if: steps.v0.outputs.move == 'true'
+        run: |
+          set -euo pipefail
+          git tag -f v0
+          git push -f origin v0
