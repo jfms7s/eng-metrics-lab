@@ -1,17 +1,21 @@
 name: release
+# Publishes ghcr.io/jfms7s/quality-report:X.Y.Z and :v0, which the quality-report action pulls by
+# default. Gates, all before the first push: tag equals the package version, the tagged commit is
+# on main, the full CI passes on it, the built image runs, and X.Y.Z is not already published.
 on:
   push:
     tags: ["v*.*.*"]
-permissions:
-  packages: write
-  contents: write
+permissions: {}
 jobs:
-  release:
+  preflight:
     runs-on: ubuntu-latest
-    env:
-      IMAGE: ghcr.io/jfms7s/quality-report
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - name: Tag must match the package version
         run: |
           python3 - <<'PY'
@@ -22,18 +26,74 @@ jobs:
           if not match or match[1] != version:
               raise SystemExit(f"tag {tag} does not match pyproject.toml version {version}")
           PY
-      - name: Log in to ghcr.io
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-      - name: Build and push
+      - name: Tagged commit must be on main
         run: |
+          set -euo pipefail
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on main; release only from main"
+            exit 1
+          fi
+
+  ci:
+    needs: preflight
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: [preflight, ci]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    env:
+      IMAGE: ghcr.io/jfms7s/quality-report
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Log in to ghcr.io
+        env:
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
+      - name: Build
+        run: |
+          set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
           docker build -t "$IMAGE:$version" -t "$IMAGE:v0" .
+      - name: Smoke-test the image
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          docker run --rm "$IMAGE:$version" quality-report --help
+          docker run --rm "$IMAGE:$version" lizard --version
+          docker run --rm "$IMAGE:$version" jscpd --version
+      - name: Refuse to overwrite a published version
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          if out="$(docker manifest inspect "$IMAGE:$version" 2>&1)"; then
+            echo "::error::$IMAGE:$version is already published; bump the version instead of re-tagging"
+            exit 1
+          fi
+          # Only a clean "not found" may go on; an auth, network or any other error stops here.
+          if ! grep -qiE 'manifest unknown|no such manifest' <<<"$out"; then
+            echo "::error::could not tell whether $IMAGE:$version exists:"
+            printf '%s\n' "$out"
+            exit 1
+          fi
+          echo "$IMAGE:$version is not published yet"
+      - name: Push
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
           docker push "$IMAGE:$version"
           if [[ "$GITHUB_REF_NAME" =~ ^v0\.[0-9]+\.[0-9]+$ ]]; then
             docker push "$IMAGE:v0"
           fi
       - name: Move the v0 tag to this release
         run: |
+          set -euo pipefail
           if [[ "$GITHUB_REF_NAME" =~ ^v0\.[0-9]+\.[0-9]+$ ]]; then
             git tag -f v0
             git push -f origin v0
