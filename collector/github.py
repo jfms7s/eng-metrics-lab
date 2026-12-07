@@ -5,12 +5,15 @@ from __future__ import annotations
 import io
 import json
 import zipfile
+import zlib
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
+
+from quality_report.store import SECTIONS
 
 API = "https://api.github.com"
 TIMEOUT = 30
@@ -20,6 +23,16 @@ MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024
 MAX_REPORT_BYTES = 2 * 1024 * 1024
 _CHUNK = 64 * 1024
 _AUTH_STATUSES = (401, 403, 404)
+# What zipfile raises for an archive it cannot open or decompress.
+_UNREADABLE_ZIP = (
+    zipfile.BadZipFile,
+    zlib.error,
+    NotImplementedError,
+    RuntimeError,
+    EOFError,
+)
+# GitHub artifact zips use only these; other methods' decoders raise their own errors.
+_SUPPORTED_METHODS = (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
 RETRY = Retry(
     total=3,
     connect=3,
@@ -167,17 +180,29 @@ def download_report(
         resp.close()
     try:
         with zipfile.ZipFile(io.BytesIO(content)) as archive:
-            if archive.getinfo(REPORT_FILE).file_size > MAX_REPORT_BYTES:
+            info = archive.getinfo(REPORT_FILE)
+            if info.compress_type not in _SUPPORTED_METHODS:
+                raise BadReportError(
+                    f"artifact {artifact_id} uses an unsupported compression method"
+                )
+            if info.file_size > MAX_REPORT_BYTES:
                 raise BadReportError(f"{REPORT_FILE} exceeds the size limit")
             data = archive.read(REPORT_FILE)
-    except zipfile.BadZipFile:
-        raise BadReportError("artifact is not a valid zip") from None
+    except _UNREADABLE_ZIP as exc:
+        # Corrupt, truncated, encrypted or unsupported archive: name the artifact, not its content.
+        raise BadReportError(
+            f"artifact {artifact_id} is not a readable zip ({type(exc).__name__})"
+        ) from None
     except KeyError:
         raise BadReportError(f"artifact has no {REPORT_FILE}") from None
     try:
         report = json.loads(data)
-    except ValueError:
+    except (ValueError, RecursionError):
+        # RecursionError: nesting deeper than the decoder's stack allows.
         raise BadReportError(f"{REPORT_FILE} is not valid JSON") from None
     if not isinstance(report, dict):
         raise BadReportError(f"{REPORT_FILE} is not a JSON object")
+    for section in SECTIONS:
+        if not isinstance(report.get(section), dict | None):
+            raise BadReportError(f"{REPORT_FILE} {section} is not a JSON object")
     return report
