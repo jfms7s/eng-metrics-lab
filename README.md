@@ -43,6 +43,21 @@ uv pip install -e '.[dev]'
 .venv/bin/pytest -m "not tools and not db"
 ```
 
+## Image dependencies
+
+The image pins what it can, so a rebuild gets the same base images and Python and npm packages. The Debian packages it installs with apt (git, ca-certificates, curl) are not pinned: they come from the current bookworm repositories and can change between rebuilds.
+
+- **Base images** are pinned by the digest of their multi-arch index (`image:tag@sha256:…`). Get a new one with `skopeo inspect --format '{{.Digest}}' docker://docker.io/library/<image>:<tag>`.
+- **Python packages** (quality-report's dependencies, lizard, vulture, deptry, setuptools to build the project) are listed in `docker/requirements.in` and locked with hashes in `docker/requirements.txt`, installed with `pip install --require-hashes`; quality-report itself goes in with `--no-deps`, and `pip check` fails the build if `pyproject.toml` needs a package the lock lacks. `pip check` doesn't check extras, though: a lock that kept `psycopg` but lost `psycopg-binary` would pass it, and only the CI image job's tests, which import psycopg inside the image, would catch it. After changing `docker/requirements.in` or the dependencies in `pyproject.toml`, regenerate the lock:
+
+  ```bash
+  cd docker && uv pip compile --universal --python-version 3.13 --generate-hashes requirements.in -o requirements.txt
+  ```
+
+- **jscpd** comes from `docker/package.json` and `docker/package-lock.json`, installed with `npm ci`. Regenerate the lock with `cd docker && npm install --package-lock-only`.
+
+Dependabot (`.github/dependabot.yml`) proposes weekly grouped updates for the base images, both locks, `pyproject.toml` and the GitHub Actions. `.quality.yml` excludes `docker/`, so the locks don't count as a project in the repo's own report.
+
 ## Mutation testing
 
 [mutmut](https://github.com/boxed/mutmut) 3.10.0 (in the `dev` extra) mutates the library code and runs the tests against each mutant:

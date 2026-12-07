@@ -1,0 +1,18 @@
+# What the quality-report image installs with pip; compiled to requirements.txt with hashes.
+# Regenerate as the README's "Image dependencies" section says.
+
+# quality-report's runtime dependencies: keep in step with pyproject.toml's `dependencies`.
+# The image build runs `pip check`, which fails if a package is missing here but does not
+# check extras: a lock with psycopg but without psycopg-binary would pass it. The CI image
+# job's tests, which import psycopg inside the image, are what would catch that.
+pyyaml
+psycopg[binary]>=3.2
+requests>=2.32
+
+# The analysis tools quality-report shells out to.
+lizard==1.24.1
+vulture==2.16
+deptry==0.25.1
+
+# Builds quality-report itself, installed with --no-build-isolation (pyproject.toml's build-system).
+setuptools>=68
