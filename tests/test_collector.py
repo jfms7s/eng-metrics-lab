@@ -1,7 +1,9 @@
 import io
 import json
+import struct
 import threading
 import zipfile
+import zlib
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -12,6 +14,7 @@ import responses
 import collector.github as cgithub
 import collector.main as cmain
 from collector.github import (
+    BadReportError,
     CollectorError,
     download_report,
     list_report_artifacts,
@@ -627,3 +630,98 @@ def test_download_does_not_retry_404(monkeypatch):
         with pytest.raises(requests.HTTPError):
             download_report(_plain_http_session(), OWNER, REPO, 7)
         assert server.requests == 1
+
+
+# --- unreadable archives (review 2026-12-07, P1) ---
+
+_LOCAL_HEADER = 30  # fixed part of a zip local file header
+
+
+def _deflated_zip(report: dict) -> bytearray:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("report.json", json.dumps(report))
+    return bytearray(buf.getvalue())
+
+
+def _central_header(body: bytearray) -> int:
+    return body.index(b"PK\x01\x02")
+
+
+def _corrupt_deflate(report: dict) -> bytes:
+    """A zip whose report.json deflate stream opens with the reserved block type (zlib.error)."""
+    body = _deflated_zip(report)
+    name_len, extra_len = struct.unpack_from("<HH", body, 26)
+    body[_LOCAL_HEADER + name_len + extra_len] = 0x07  # BFINAL=1, BTYPE=11 (reserved)
+    return bytes(body)
+
+
+def _unsupported_method(report: dict) -> bytes:
+    """A zip whose report.json claims compression method 99 (NotImplementedError)."""
+    body = _deflated_zip(report)
+    struct.pack_into("<H", body, 8, 99)
+    struct.pack_into("<H", body, _central_header(body) + 10, 99)
+    return bytes(body)
+
+
+def _encrypted(report: dict) -> bytes:
+    """A zip whose report.json is flagged as encrypted (RuntimeError without a password)."""
+    body = _deflated_zip(report)
+    body[6] |= 0x01
+    body[_central_header(body) + 8] |= 0x01
+    return bytes(body)
+
+
+def _truncated(report: dict) -> bytes:
+    body = _deflated_zip(report)
+    return bytes(body[: len(body) // 2])
+
+
+def test_corrupt_deflate_stream_fixture_raises_zlib_error(sample):
+    with (
+        zipfile.ZipFile(io.BytesIO(_corrupt_deflate(sample))) as archive,
+        pytest.raises(zlib.error),
+    ):
+        archive.read("report.json")
+
+
+@pytest.mark.parametrize(
+    "make", [_corrupt_deflate, _unsupported_method, _encrypted, _truncated]
+)
+@responses.activate
+def test_unreadable_archive_raises_bad_report_error(make, sample):
+    add_zip(9, make(sample))
+    with pytest.raises(BadReportError, match="artifact 9"):
+        download_report(session(), OWNER, REPO, 9)
+
+
+@responses.activate
+def test_archive_ending_early_raises_bad_report_error(monkeypatch, sample):
+    # zipfile raises EOFError when the archive ends inside an entry's data; its overlap
+    # checks make that hard to build by hand, so the read is stubbed instead.
+    def short_read(self, name, pwd=None):
+        raise EOFError
+
+    monkeypatch.setattr(zipfile.ZipFile, "read", short_read)
+    add_zip(9, zip_bytes(sample))
+    with pytest.raises(BadReportError, match="artifact 9"):
+        download_report(session(), OWNER, REPO, 9)
+
+
+@responses.activate
+def test_main_collect_continues_after_corrupt_deflate_artifact(
+    main_env, report, capsys
+):
+    url = f"https://api.github.com/repos/{OWNER}/{REPO}/actions/artifacts"
+    responses.add(responses.GET, url, json={"artifacts": [artifact(1, 0.1)]})
+    responses.add(responses.GET, f"{url}/1/zip", body=_corrupt_deflate(report("c1")))
+    other = f"https://api.github.com/repos/{OWNER}/other/actions/artifacts"
+    responses.add(responses.GET, other, json={"artifacts": [artifact(2, 0.1)]})
+    responses.add(
+        responses.GET, f"{other}/2/zip", body=zip_bytes(report("c2", "other"))
+    )
+    assert main(["collect"]) == 1
+    captured = capsys.readouterr()
+    assert f"{REPO} inserted=0 skipped=0 rejected=0 failed=1" in captured.out
+    assert "other inserted=1 skipped=0 rejected=0 failed=0" in captured.out
+    assert "artifact 1 failed (BadReportError)" in captured.err

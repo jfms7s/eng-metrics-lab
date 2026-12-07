@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import zipfile
+import zlib
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -20,6 +21,14 @@ MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024
 MAX_REPORT_BYTES = 2 * 1024 * 1024
 _CHUNK = 64 * 1024
 _AUTH_STATUSES = (401, 403, 404)
+# What zipfile raises for an archive it cannot open or decompress.
+_UNREADABLE_ZIP = (
+    zipfile.BadZipFile,
+    zlib.error,
+    NotImplementedError,
+    RuntimeError,
+    EOFError,
+)
 RETRY = Retry(
     total=3,
     connect=3,
@@ -170,8 +179,11 @@ def download_report(
             if archive.getinfo(REPORT_FILE).file_size > MAX_REPORT_BYTES:
                 raise BadReportError(f"{REPORT_FILE} exceeds the size limit")
             data = archive.read(REPORT_FILE)
-    except zipfile.BadZipFile:
-        raise BadReportError("artifact is not a valid zip") from None
+    except _UNREADABLE_ZIP as exc:
+        # Corrupt, truncated, encrypted or unsupported archive: name the artifact, not its content.
+        raise BadReportError(
+            f"artifact {artifact_id} is not a readable zip ({type(exc).__name__})"
+        ) from None
     except KeyError:
         raise BadReportError(f"artifact has no {REPORT_FILE}") from None
     try:
