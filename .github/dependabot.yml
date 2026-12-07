@@ -1,0 +1,52 @@
+# Weekly update PRs, one per ecosystem (each groups all its updates).
+version: 2
+updates:
+  # The Dockerfile's base images, pinned by digest.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      docker:
+        patterns: ["*"]
+
+  # The image's Python lock, docker/requirements.txt, compiled by `uv pip compile` from
+  # docker/requirements.in. The uv ecosystem reruns uv with the options in the lock's header
+  # (--universal, --python-version 3.13, --generate-hashes); the pip ecosystem would rerun
+  # pip-tools instead.
+  - package-ecosystem: uv
+    directory: /docker
+    schedule:
+      interval: weekly
+    groups:
+      image-python:
+        patterns: ["*"]
+
+  # pyproject.toml (the dev extra pins vulture, deptry and mutmut). docker/ is left to the
+  # uv entry above: without the exclude, pip would pick up its requirements files too.
+  - package-ecosystem: pip
+    directory: /
+    exclude-paths: ["docker/**"]
+    schedule:
+      interval: weekly
+    groups:
+      python:
+        patterns: ["*"]
+
+  # jscpd's npm tree in the image, docker/package-lock.json.
+  - package-ecosystem: npm
+    directory: /docker
+    schedule:
+      interval: weekly
+    groups:
+      image-npm:
+        patterns: ["*"]
+
+  # Workflows and the composite action in action/.
+  - package-ecosystem: github-actions
+    directories: ["/", "/action"]
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]

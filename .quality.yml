@@ -1,3 +1,6 @@
 # Test fixtures are sample projects in other languages, not this repo's own code.
+# docker/ holds the image's dependency locks (a package.json for jscpd, a requirements
+# file), not a project: left in, they would add TypeScript and run deptry on them.
 exclude:
   - tests/fixtures/**
+  - docker/**
