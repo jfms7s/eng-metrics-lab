@@ -3,6 +3,6 @@
   "private": true,
   "description": "jscpd for the quality-report image, installed with npm ci from package-lock.json",
   "dependencies": {
-    "jscpd": "4.3.0"
+    "jscpd": "5.4.3"
   }
 }
