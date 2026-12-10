@@ -250,6 +250,15 @@ def _raw(id_, age_days, expired=False):
     }
 
 
+def _list_two_pages(page1):
+    """List with `page1` as the first page and one artifact (7) on the second, since 3 days back."""
+    responses.add(responses.GET, LIST_URL, json={"artifacts": page1})
+    responses.add(responses.GET, LIST_URL, json={"artifacts": [_raw(7, 0.2)]})
+    return list_report_artifacts(
+        new_session("t"), OWNER, REPO, WHEN - timedelta(days=3)
+    )
+
+
 @responses.activate
 def test_listing_keeps_boundary_and_drops_expired_and_older():
     responses.add(
@@ -268,11 +277,7 @@ def test_listing_keeps_boundary_and_drops_expired_and_older():
 @responses.activate
 def test_listing_follows_full_page_that_is_only_partly_older():
     page1 = [_raw(i, 0.5) for i in range(99)] + [_raw(999, 30)]
-    responses.add(responses.GET, LIST_URL, json={"artifacts": page1})
-    responses.add(responses.GET, LIST_URL, json={"artifacts": [_raw(7, 0.2)]})
-    arts = list_report_artifacts(
-        new_session("t"), OWNER, REPO, WHEN - timedelta(days=3)
-    )
+    arts = _list_two_pages(page1)
     assert len(arts) == 100
     assert [c.request.params["page"] for c in responses.calls] == ["1", "2"]
 
@@ -280,11 +285,7 @@ def test_listing_follows_full_page_that_is_only_partly_older():
 @responses.activate
 def test_listing_stops_on_full_page_of_expired_but_recent_artifacts_only_when_older():
     page1 = [_raw(i, 0.5, expired=True) for i in range(100)]
-    responses.add(responses.GET, LIST_URL, json={"artifacts": page1})
-    responses.add(responses.GET, LIST_URL, json={"artifacts": [_raw(7, 0.2)]})
-    arts = list_report_artifacts(
-        new_session("t"), OWNER, REPO, WHEN - timedelta(days=3)
-    )
+    arts = _list_two_pages(page1)
     assert [a.id for a in arts] == [7]
     assert len(responses.calls) == 2
 
