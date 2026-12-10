@@ -60,6 +60,57 @@ def test_mask_raw_identifier_is_not_a_raw_string():
     assert mask('let r#type = "x";') == "let r#type =    ;"
 
 
+# Each pair was recorded from the lexer before it was split into helpers.
+_MASK_CASES = [
+    ('let a = 1; // c "x"\nlet b = 2;', "let a = 1;         \nlet b = 2;"),
+    ("a /* x /* y */ z */ b", "a                   b"),
+    ("a /* unterminated /* x */ y", "a                          "),
+    ("a // no newline at end", "a                     "),
+    ("a /", "a /"),
+    ('let s = "a\\"b" + c;', "let s =        + c;"),
+    ('let s = "unterminated \\', "let s =                "),
+    ('let s = "multi\nline";', "let s =       \n     ;"),
+    ('let r = r#"a "quoted" b"# + 1;', "let r =                   + 1;"),
+    ('let r = r##"a "# still"## + 1;', "let r =                   + 1;"),
+    ('let r = r"raw \\ no escape" + 1;', "let r =                    + 1;"),
+    ('let r = r#"unterminated', "let r =                "),
+    (
+        'let b = b"by\\"tes"; let c = c"cstr"; let d = br#"x"y"#; let e = cr"z";',
+        "let b = b         ; let c = c      ; let d =          ; let e =      ;",
+    ),
+    (
+        "let b = b'x'; let c = '\\n'; let d = '\\x41'; let e = '\\u{1F600}'; let f = '\"';",
+        "let b = b   ; let c =     ; let d =       ; let e =            ; let f =    ;",
+    ),
+    ("fn f<'a>(x: &'a str) -> &'a str { x }", "fn f<'a>(x: &'a str) -> &'a str { x }"),
+    ("let x = 'a'; let y: &'static str;", "let x =    ; let y: &'static str;"),
+    ("'\\''", "    "),
+    ("let q = '\\\\';", "let q =     ;"),
+    (
+        'let bar = r#bar; let for_r = 1; let xr"y";',
+        "let bar = r#bar; let for_r = 1; let xr   ;",
+    ),
+    ('let r#type = 1; r#"s"#', "let r#type = 1;       "),
+    ('abr"x" br"y"', "abr         "),
+    ("'ab'", "'ab'"),
+    ("'\n'", "'\n'"),
+    ("a b c \" é ü \" 'é' // ü\n", "a b c                 \n"),
+    ('x = "a"/*b*/"c"//d\n', "x =               \n"),
+    ("/**/ /*/ x */ y", "              y"),
+    ('"', " "),
+    ("'", "'"),
+    ("r", "r"),
+    ("r#", "r#"),
+    ('br#"', "    "),
+    ("", ""),
+]
+
+
+@pytest.mark.parametrize(("src", "expected"), _MASK_CASES)
+def test_mask_tricky_snippets(src, expected):
+    assert mask(src) == expected
+
+
 # --- attributes ---
 
 
