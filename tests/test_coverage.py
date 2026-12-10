@@ -85,6 +85,25 @@ def test_parse_lcov_rejects_malformed_records(text):
         parse_lcov(text)
 
 
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("SF:a.ts\nSF:b.ts\n", "lcov line 2: SF before end_of_record"),
+        ("SF:a.ts\nDA:1,1\n", "lcov ends inside an SF record"),
+        ("DA:1,1\n", "lcov line 1: DA outside an SF record"),
+        ("SF:a.ts\nBRDA:1,0\n", "lcov line 2: bad BRDA record"),
+    ],
+)
+def test_parse_lcov_error_messages(text, message):
+    with pytest.raises(ValueError, match=message):
+        parse_lcov(text)
+
+
+def test_parse_lcov_stray_end_of_record_is_ignored():
+    text = "end_of_record\nSF:a.ts\nDA:1,1\nend_of_record\n"
+    assert list(parse_lcov(text)) == ["a.ts"]
+
+
 def test_parse_lcov_brda_branch_expression_with_commas():
     # lcov 2.x may name a branch with an expression that itself contains commas.
     text = "SF:a.ts\nDA:4,1\nBRDA:4,0,(a, b) => true,1\nBRDA:4,0,(a, b) => false,-\n"
@@ -151,6 +170,12 @@ def test_go_module_roots_duplicate_module_is_dropped(repo, capsys):
     (repo / "tools" / "go.mod").write_text("module example.com/m\n")
     assert go_module_roots(repo, EXCLUDE) == {}
     assert "example.com/m" in capsys.readouterr().err
+
+
+def test_go_module_roots_ignores_go_mod_without_module_line(repo):
+    (repo / "tools").mkdir()
+    (repo / "tools" / "go.mod").write_text("go 1.22\n")
+    assert go_module_roots(repo, EXCLUDE) == {"example.com/m": "server"}
 
 
 def test_go_module_roots_skips_dirs_go_ignores(repo, capsys):
