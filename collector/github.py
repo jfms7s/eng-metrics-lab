@@ -113,6 +113,29 @@ def _to_artifact(raw: dict) -> Artifact:
     )
 
 
+def _fetch_page(
+    session: requests.Session, owner: str, repo: str, name: str, page: int
+) -> list[Artifact]:
+    """One page of the artifact listing; a CollectorError if GitHub cannot serve it."""
+    try:
+        resp = session.get(
+            f"{API}/repos/{owner}/{repo}/actions/artifacts",
+            params={"name": name, "per_page": PER_PAGE, "page": page},
+            timeout=TIMEOUT,
+        )
+    except requests.RequestException as exc:
+        raise CollectorError(
+            f"{owner}/{repo}: listing failed ({type(exc).__name__})"
+        ) from None
+    if resp.status_code in _AUTH_STATUSES:
+        raise CollectorError(f"{owner}/{repo}: GitHub returned HTTP {resp.status_code}")
+    if not resp.ok:
+        raise CollectorError(
+            f"{owner}/{repo}: listing failed with HTTP {resp.status_code}"
+        )
+    return [_to_artifact(raw) for raw in resp.json().get("artifacts", [])]
+
+
 def list_report_artifacts(
     session: requests.Session,
     owner: str,
@@ -121,29 +144,10 @@ def list_report_artifacts(
     name: str = "quality-report",
 ) -> list[Artifact]:
     """Unexpired artifacts called `name` created at or after `since`, newest first."""
-    url = f"{API}/repos/{owner}/{repo}/actions/artifacts"
     found: list[Artifact] = []
     page = 1
     while True:
-        try:
-            resp = session.get(
-                url,
-                params={"name": name, "per_page": PER_PAGE, "page": page},
-                timeout=TIMEOUT,
-            )
-        except requests.RequestException as exc:
-            raise CollectorError(
-                f"{owner}/{repo}: listing failed ({type(exc).__name__})"
-            ) from None
-        if resp.status_code in _AUTH_STATUSES:
-            raise CollectorError(
-                f"{owner}/{repo}: GitHub returned HTTP {resp.status_code}"
-            )
-        if not resp.ok:
-            raise CollectorError(
-                f"{owner}/{repo}: listing failed with HTTP {resp.status_code}"
-            )
-        batch = [_to_artifact(raw) for raw in resp.json().get("artifacts", [])]
+        batch = _fetch_page(session, owner, repo, name, page)
         found.extend(a for a in batch if not a.expired and a.created_at >= since)
         # Newest first: once a whole page predates `since`, later pages can only be older.
         if len(batch) < PER_PAGE or all(a.created_at < since for a in batch):
