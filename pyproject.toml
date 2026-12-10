@@ -43,6 +43,9 @@ pytest_add_cli_args = ["-m", "not tools and not db"]
 target-version = "py311"
 extend-exclude = ["tests/fixtures"]
 
-[tool.deptry.per_rule_ignores]
-# mutmut is a command-line tool (scheduled mutation run), never imported.
-DEP002 = ["mutmut"]
+[tool.deptry]
+# The `dev` extra is development tooling, not a runtime dependency: pytest and responses are
+# imported only by tests/ (which deptry doesn't scan), and pytest-cov, ruff, vulture, deptry
+# and mutmut are command-line tools that are never imported. Declaring it as dev keeps deptry
+# from reporting each of them as an unused dependency (DEP002).
+pep621_dev_dependency_groups = ["dev"]

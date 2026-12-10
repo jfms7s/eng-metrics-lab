@@ -32,7 +32,7 @@ from collector.hotspots import (
 )
 from collector.migrate import migrate
 from quality_report.store import connect, insert_report
-from quality_report.tools import warn
+from quality_report.tools import run_subcommand, warn
 
 DEFAULT_LOOKBACK_DAYS = 3
 
@@ -288,8 +288,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _build_parser().parse_args(argv)
-    return args.func(args)
+    return run_subcommand(_build_parser(), argv)
 
 
 if __name__ == "__main__":

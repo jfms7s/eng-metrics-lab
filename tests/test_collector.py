@@ -25,6 +25,7 @@ from collector.main import collect, main
 NOW = datetime.now(UTC)
 OWNER, REPO = "jfms7s", "replica-sync"
 LIST_URL = f"https://api.github.com/repos/{OWNER}/{REPO}/actions/artifacts"
+OTHER_URL = f"https://api.github.com/repos/{OWNER}/other/actions/artifacts"
 TOKEN = "ghp_supersecret_token_value"
 
 
@@ -67,8 +68,14 @@ def since():
     return NOW - timedelta(days=3)
 
 
-def add_zip(id_, body):
-    responses.add(responses.GET, f"{LIST_URL}/{id_}/zip", body=body, status=200)
+def add_zip(id_, body, url=LIST_URL):
+    responses.add(responses.GET, f"{url}/{id_}/zip", body=body, status=200)
+
+
+def add_other_repo(report):
+    """A second repo, `other`, with one good artifact (2, commit c2) for main() to collect."""
+    responses.add(responses.GET, OTHER_URL, json={"artifacts": [artifact(2, 0.1)]})
+    add_zip(2, zip_bytes(report("c2", "other")), url=OTHER_URL)
 
 
 @pytest.fixture
@@ -157,7 +164,8 @@ def test_list_stops_when_page_entirely_older():
     assert len(responses.calls) == 1
 
 
-def test_download_extracts_report_json(gh_mock):
+@pytest.mark.usefixtures("gh_mock")
+def test_download_extracts_report_json():
     assert download_report(session(), OWNER, REPO, 3)["schema"] == 1
 
 
@@ -177,13 +185,15 @@ def test_download_bad_artifact_raises_value_error(body):
         download_report(session(), OWNER, REPO, 9)
 
 
-def test_collect_overlapping_window_counts_skipped(gh_mock, stored):
+@pytest.mark.usefixtures("gh_mock")
+def test_collect_overlapping_window_counts_skipped(stored):
     first = collect(None, session(), OWNER, [REPO], since())
     second = collect(None, session(), OWNER, [REPO], since())
     assert (first.inserted, second.inserted, second.skipped) == (1, 0, 1)
 
 
-def test_collect_prints_summary_line(gh_mock, stored, capsys):
+@pytest.mark.usefixtures("gh_mock")
+def test_collect_prints_summary_line(stored, capsys):
     collect(None, session(), OWNER, [REPO], since())
     assert (
         capsys.readouterr().out.strip()
@@ -267,15 +277,17 @@ def main_env(monkeypatch, stored):
     monkeypatch.setattr(cmain, "connect", lambda url: FakeConn())
 
 
+@pytest.mark.usefixtures("main_env")
 @pytest.mark.parametrize("missing", list(ENV))
-def test_collect_missing_env_exits_2(main_env, monkeypatch, capsys, missing):
+def test_collect_missing_env_exits_2(monkeypatch, capsys, missing):
     monkeypatch.delenv(missing)
     assert main(["collect"]) == 2
     assert missing in capsys.readouterr().err
 
 
+@pytest.mark.usefixtures("main_env")
 @responses.activate
-def test_main_collect_success_trims_repos(main_env, report, capsys):
+def test_main_collect_success_trims_repos(report, capsys):
     for repo, sha in ((REPO, "c1"), ("other", "c2")):
         url = f"https://api.github.com/repos/{OWNER}/{repo}/actions/artifacts"
         responses.add(
@@ -290,32 +302,22 @@ def test_main_collect_success_trims_repos(main_env, report, capsys):
     ]
 
 
+@pytest.mark.usefixtures("main_env")
 @responses.activate
-def test_main_collect_exits_1_on_failed_but_processes_other_repos(
-    main_env, report, capsys
-):
-    url = f"https://api.github.com/repos/{OWNER}/{REPO}/actions/artifacts"
-    responses.add(responses.GET, url, json={"artifacts": [artifact(1, 0.1)]})
-    responses.add(responses.GET, f"{url}/1/zip", body=b"corrupt")
-    other = f"https://api.github.com/repos/{OWNER}/other/actions/artifacts"
-    responses.add(responses.GET, other, json={"artifacts": [artifact(2, 0.1)]})
-    responses.add(
-        responses.GET, f"{other}/2/zip", body=zip_bytes(report("c2", "other"))
-    )
+def test_main_collect_exits_1_on_failed_but_processes_other_repos(report, capsys):
+    _one_artifact(artifact(1, 0.1), b"corrupt")
+    add_other_repo(report)
     assert main(["collect"]) == 1
     assert "other inserted=1" in capsys.readouterr().out
 
 
+@pytest.mark.usefixtures("main_env")
 @responses.activate
-def test_main_collect_401_exits_1_and_never_leaks_token(main_env, report, capsys):
+def test_main_collect_401_exits_1_and_never_leaks_token(report, capsys):
     responses.add(
         responses.GET, LIST_URL, status=401, json={"message": "Bad credentials"}
     )
-    other = f"https://api.github.com/repos/{OWNER}/other/actions/artifacts"
-    responses.add(responses.GET, other, json={"artifacts": [artifact(2, 0.1)]})
-    responses.add(
-        responses.GET, f"{other}/2/zip", body=zip_bytes(report("c2", "other"))
-    )
+    add_other_repo(report)
     assert main(["collect"]) == 1
     captured = capsys.readouterr()
     assert "401" in captured.err
@@ -404,7 +406,7 @@ def test_db_rejected_report_is_failed_rolled_back_and_run_continues(
     monkeypatch.setattr(cmain, "connect", lambda url: conn)
     for k, v in ENV.items():
         monkeypatch.setenv(k, v)
-    url = f"https://api.github.com/repos/{OWNER}/{REPO}/actions/artifacts"
+    url = LIST_URL
     responses.add(
         responses.GET,
         url,
@@ -412,7 +414,7 @@ def test_db_rejected_report_is_failed_rolled_back_and_run_continues(
     )
     responses.add(responses.GET, f"{url}/1/zip", body=zip_bytes(report("bad")))
     responses.add(responses.GET, f"{url}/2/zip", body=zip_bytes(report("good")))
-    other = f"https://api.github.com/repos/{OWNER}/other/actions/artifacts"
+    other = OTHER_URL
     responses.add(
         responses.GET, other, json={"artifacts": [artifact(3, 0.1, sha="next")]}
     )
@@ -509,15 +511,15 @@ def test_report_commit_differing_from_run_commit_is_rejected(stored, report, cap
     assert "commit differs" in capsys.readouterr().err
 
 
+@pytest.mark.usefixtures("main_env")
 @responses.activate
-def test_rejections_do_not_fail_the_run(main_env, report, capsys):
+def test_rejections_do_not_fail_the_run(report, capsys):
     responses.add(
         responses.GET,
         LIST_URL,
         json={"artifacts": [artifact(1, 0.1, repo_id=1, head_repo_id=2)]},
     )
-    other = f"https://api.github.com/repos/{OWNER}/other/actions/artifacts"
-    responses.add(responses.GET, other, json={"artifacts": []})
+    responses.add(responses.GET, OTHER_URL, json={"artifacts": []})
     assert main(["collect"]) == 0
 
 
@@ -699,7 +701,7 @@ def test_unreadable_archive_raises_bad_report_error(make, sample):
 def test_archive_ending_early_raises_bad_report_error(monkeypatch, sample):
     # zipfile raises EOFError when the archive ends inside an entry's data; its overlap
     # checks make that hard to build by hand, so the read is stubbed instead.
-    def short_read(self, name, pwd=None):
+    def short_read(*_args, **_kwargs):
         raise EOFError
 
     monkeypatch.setattr(zipfile.ZipFile, "read", short_read)
@@ -708,18 +710,11 @@ def test_archive_ending_early_raises_bad_report_error(monkeypatch, sample):
         download_report(session(), OWNER, REPO, 9)
 
 
+@pytest.mark.usefixtures("main_env")
 @responses.activate
-def test_main_collect_continues_after_corrupt_deflate_artifact(
-    main_env, report, capsys
-):
-    url = f"https://api.github.com/repos/{OWNER}/{REPO}/actions/artifacts"
-    responses.add(responses.GET, url, json={"artifacts": [artifact(1, 0.1)]})
-    responses.add(responses.GET, f"{url}/1/zip", body=_corrupt_deflate(report("c1")))
-    other = f"https://api.github.com/repos/{OWNER}/other/actions/artifacts"
-    responses.add(responses.GET, other, json={"artifacts": [artifact(2, 0.1)]})
-    responses.add(
-        responses.GET, f"{other}/2/zip", body=zip_bytes(report("c2", "other"))
-    )
+def test_main_collect_continues_after_corrupt_deflate_artifact(report, capsys):
+    _one_artifact(artifact(1, 0.1), _corrupt_deflate(report("c1")))
+    add_other_repo(report)
     assert main(["collect"]) == 1
     captured = capsys.readouterr()
     assert f"{REPO} inserted=0 skipped=0 rejected=0 failed=1" in captured.out
@@ -796,20 +791,11 @@ def test_report_with_null_section_is_accepted(sample):
     assert download_report(session(), OWNER, REPO, 9)["cognitive"] is None
 
 
+@pytest.mark.usefixtures("main_env")
 @responses.activate
-def test_main_collect_counts_non_object_section_as_failed(main_env, report, capsys):
-    url = f"https://api.github.com/repos/{OWNER}/{REPO}/actions/artifacts"
-    responses.add(responses.GET, url, json={"artifacts": [artifact(1, 0.1)]})
-    responses.add(
-        responses.GET,
-        f"{url}/1/zip",
-        body=zip_bytes({**report("c1"), "duplication": [1]}),
-    )
-    other = f"https://api.github.com/repos/{OWNER}/other/actions/artifacts"
-    responses.add(responses.GET, other, json={"artifacts": [artifact(2, 0.1)]})
-    responses.add(
-        responses.GET, f"{other}/2/zip", body=zip_bytes(report("c2", "other"))
-    )
+def test_main_collect_counts_non_object_section_as_failed(report, capsys):
+    _one_artifact(artifact(1, 0.1), zip_bytes({**report("c1"), "duplication": [1]}))
+    add_other_repo(report)
     assert main(["collect"]) == 1
     captured = capsys.readouterr()
     assert f"{REPO} inserted=0 skipped=0 rejected=0 failed=1" in captured.out
@@ -823,9 +809,10 @@ class _Unforeseen(Exception):
     pass
 
 
+@pytest.mark.usefixtures("main_env")
 @responses.activate
 def test_unforeseen_error_in_one_artifact_does_not_end_the_run(
-    main_env, monkeypatch, report, capsys
+    monkeypatch, report, capsys
 ):
     seen = []
 
@@ -836,7 +823,7 @@ def test_unforeseen_error_in_one_artifact_does_not_end_the_run(
         return True
 
     monkeypatch.setattr(cmain, "insert_report", flaky_insert)
-    url = f"https://api.github.com/repos/{OWNER}/{REPO}/actions/artifacts"
+    url = LIST_URL
     responses.add(
         responses.GET,
         url,
@@ -844,11 +831,7 @@ def test_unforeseen_error_in_one_artifact_does_not_end_the_run(
     )
     responses.add(responses.GET, f"{url}/1/zip", body=zip_bytes(report("c1")))
     responses.add(responses.GET, f"{url}/3/zip", body=zip_bytes(report("c3")))
-    other = f"https://api.github.com/repos/{OWNER}/other/actions/artifacts"
-    responses.add(responses.GET, other, json={"artifacts": [artifact(2, 0.1)]})
-    responses.add(
-        responses.GET, f"{other}/2/zip", body=zip_bytes(report("c2", "other"))
-    )
+    add_other_repo(report)
     assert main(["collect"]) == 1
     captured = capsys.readouterr()
     assert seen == ["c1", "c3", "c2"]
