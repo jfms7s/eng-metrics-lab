@@ -346,7 +346,7 @@ def _stub_tool(monkeypatch, rc, stdout="", stderr="", *, report=None):
 
     calls = []
 
-    def fake(args, **kwargs):
+    def fake(args, **_kwargs):
         calls.append(args)
         if report is not None:
             Path(args[args.index("--json-output") + 1]).write_text(report)

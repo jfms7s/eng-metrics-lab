@@ -125,7 +125,7 @@ def test_run_tool_timeout_warns_and_returns_none(monkeypatch, capsys):
 
     from quality_report.tools import run_tool
 
-    def boom(*args, **kwargs):
+    def boom(*_args, **_kwargs):
         raise subprocess.TimeoutExpired(cmd="x", timeout=1)
 
     monkeypatch.setattr(subprocess, "run", boom)
