@@ -51,18 +51,8 @@ class Config:
     """Languages declared in `.quality.yml`, added to the ones manifests reveal."""
 
 
-def load_config(repo: Path, path: Path | None = None) -> Config:
-    """Load `<repo>/.quality.yml` (or `path`); repo excludes are added to the defaults."""
-    config_path = path if path is not None else repo / CONFIG_FILENAME
-    raw: dict = {}
-    if config_path.is_file():
-        loaded = yaml.safe_load(config_path.read_text())
-        if loaded is not None:
-            if not isinstance(loaded, dict):
-                raise ValueError(f"{config_path}: expected a mapping at top level")
-            raw = loaded
-
-    known = {
+_KNOWN_KEYS = frozenset(
+    {
         "exclude",
         "complexity_threshold",
         "cognitive_threshold",
@@ -71,15 +61,31 @@ def load_config(repo: Path, path: Path | None = None) -> Config:
         "coverage_languages",
         "languages",
     }
-    unknown = sorted(set(raw) - known)
-    if unknown:
-        raise ValueError(f"{config_path}: unknown key(s): {', '.join(unknown)}")
+)
 
+
+def _read_raw(config_path: Path) -> dict:
+    """The top-level mapping of the config file; empty if the file is absent or blank."""
+    if not config_path.is_file():
+        return {}
+    loaded = yaml.safe_load(config_path.read_text())
+    if loaded is None:
+        return {}
+    if not isinstance(loaded, dict):
+        raise ValueError(f"{config_path}: expected a mapping at top level")  # noqa: TRY004 - ValueError is the documented error
+    return loaded
+
+
+def _merged_excludes(raw: dict, config_path: Path) -> list[str]:
+    """The default excludes followed by the repo's own, minus those already default."""
     extra = raw.get("exclude") or []
     if not isinstance(extra, list):
         raise TypeError(f"{config_path}: 'exclude' must be a list")
-    exclude = list(DEFAULT_EXCLUDES) + [e for e in extra if e not in DEFAULT_EXCLUDES]
+    return list(DEFAULT_EXCLUDES) + [e for e in extra if e not in DEFAULT_EXCLUDES]
 
+
+def _duplication_formats(raw: dict, config_path: Path) -> list[str] | None:
+    """`duplication_formats` as a list of strings; None if the key is absent."""
     formats = raw.get("duplication_formats")
     if formats is not None and (
         not isinstance(formats, list) or not all(isinstance(f, str) for f in formats)
@@ -87,7 +93,20 @@ def load_config(repo: Path, path: Path | None = None) -> Config:
         raise TypeError(
             f"{config_path}: 'duplication_formats' must be a list of strings"
         )
+    return formats
 
+
+def load_config(repo: Path, path: Path | None = None) -> Config:
+    """Load `<repo>/.quality.yml` (or `path`); repo excludes are added to the defaults."""
+    config_path = path if path is not None else repo / CONFIG_FILENAME
+    raw = _read_raw(config_path)
+
+    unknown = sorted(set(raw) - _KNOWN_KEYS)
+    if unknown:
+        raise ValueError(f"{config_path}: unknown key(s): {', '.join(unknown)}")
+
+    exclude = _merged_excludes(raw, config_path)
+    formats = _duplication_formats(raw, config_path)
     coverage_languages = _language_list(raw, "coverage_languages", config_path)
     languages = _language_list(raw, "languages", config_path)
 

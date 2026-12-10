@@ -117,3 +117,96 @@ def test_tool_versions_with_empty_path_reports_only_quality_report(monkeypatch):
     assert tool_versions() == {
         "quality-report": importlib.metadata.version("quality-report")
     }
+
+
+def _no_git(monkeypatch):
+    monkeypatch.setenv("PATH", "")
+
+
+def test_resolve_context_github_push_uses_ref_name(tmp_path, monkeypatch):
+    _no_git(monkeypatch)
+    env = {
+        "GITHUB_ACTIONS": "true",
+        "GITHUB_REPOSITORY": "owner/repo",
+        "GITHUB_SHA": "sha1",
+        "GITHUB_REF_NAME": "main",
+        "GITHUB_HEAD_REF": "",
+        "GITHUB_RUN_ID": "7",
+    }
+    assert resolve_context(env, tmp_path) == RunContext(
+        "repo", "sha1", "main", "github", "7"
+    )
+
+
+def test_resolve_context_github_without_repository_uses_directory_name(
+    tmp_path, monkeypatch
+):
+    _no_git(monkeypatch)
+    env = {"GITHUB_ACTIONS": "true", "GITHUB_SHA": "s", "GITHUB_REF_NAME": "b"}
+    assert resolve_context(env, tmp_path).repo == tmp_path.name
+    env["GITHUB_REPOSITORY"] = "trailing/"
+    assert resolve_context(env, tmp_path).repo == tmp_path.name
+
+
+def test_resolve_context_github_requires_exact_true(tmp_path, monkeypatch, capsys):
+    _no_git(monkeypatch)
+    env = {"GITHUB_ACTIONS": "1", "GITHUB_SHA": "s", "GITHUB_REF_NAME": "b"}
+    ctx = resolve_context(env, tmp_path)
+    assert (ctx.commit, ctx.branch, ctx.ci_system, ctx.run) == (
+        "unknown",
+        "unknown",
+        "local",
+        None,
+    )
+    assert capsys.readouterr().err.splitlines() == [
+        "quality-report: warning: git not found; skipped",
+        "quality-report: warning: git not found; skipped",
+        "quality-report: warning: could not determine the commit; using 'unknown'",
+        "quality-report: warning: could not determine the branch; using 'unknown'",
+    ]
+
+
+def test_resolve_context_woodpecker_wins_over_github(tmp_path):
+    env = {
+        "CI": "woodpecker",
+        "CI_REPO_NAME": "wp",
+        "CI_COMMIT_SHA": "w",
+        "CI_COMMIT_BRANCH": "wb",
+        "GITHUB_ACTIONS": "true",
+        "GITHUB_REPOSITORY": "o/gh",
+        "GITHUB_SHA": "g",
+        "GITHUB_REF_NAME": "gb",
+    }
+    assert resolve_context(env, tmp_path) == RunContext(
+        "wp", "w", "wb", "woodpecker", None
+    )
+
+
+def test_resolve_context_overrides_apply_per_field_and_empty_falls_through(
+    tmp_path, monkeypatch
+):
+    _no_git(monkeypatch)
+    env = {
+        "CI": "woodpecker",
+        "CI_REPO_NAME": "wp",
+        "CI_COMMIT_SHA": "w",
+        "CI_COMMIT_BRANCH": "wb",
+        "CI_PIPELINE_NUMBER": "3",
+        "QUALITY_REPO": "",
+        "QUALITY_COMMIT": "mine",
+        "QUALITY_CI_SYSTEM": "custom",
+        "QUALITY_RUN": "run-9",
+    }
+    assert resolve_context(env, tmp_path) == RunContext(
+        "wp", "mine", "wb", "custom", "run-9"
+    )
+
+
+def test_resolve_context_missing_branch_alone_warns_once(tmp_path, monkeypatch, capsys):
+    _no_git(monkeypatch)
+    ctx = resolve_context({"QUALITY_COMMIT": "c"}, tmp_path)
+    assert (ctx.commit, ctx.branch) == ("c", "unknown")
+    assert capsys.readouterr().err.splitlines() == [
+        "quality-report: warning: git not found; skipped",
+        "quality-report: warning: could not determine the branch; using 'unknown'",
+    ]

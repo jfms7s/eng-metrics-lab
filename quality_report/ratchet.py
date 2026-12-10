@@ -129,6 +129,11 @@ def can_tighten(report: dict, baseline: dict) -> bool:
     )
 
 
+def _field(section: dict | None, key: str):
+    """`section[key]`, or None when the report lacks the whole section."""
+    return None if section is None else section[key]
+
+
 def make_baseline(report: dict, now: datetime) -> dict:
     duplication = report.get("duplication")
     dead_code = report.get("dead_code")
@@ -139,17 +144,11 @@ def make_baseline(report: dict, now: datetime) -> dict:
         "schema": 1,
         "recorded_at": now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "commit": report["commit"],
-        "duplication_percent": None if duplication is None else duplication["percent"],
-        "dead_code_total": None if dead_code is None else dead_code["total"],
-        "complexity_threshold": None if complexity is None else complexity["threshold"],
-        "functions_over_threshold": (
-            None if complexity is None else complexity["functions_over_threshold"]
-        ),
-        "cognitive_threshold": None if cognitive is None else cognitive["threshold"],
-        "cognitive_over_threshold": (
-            None if cognitive is None else cognitive["functions_over_threshold"]
-        ),
-        "coverage_lines_percent": (
-            None if coverage is None else coverage["lines_percent"]
-        ),
+        "duplication_percent": _field(duplication, "percent"),
+        "dead_code_total": _field(dead_code, "total"),
+        "complexity_threshold": _field(complexity, "threshold"),
+        "functions_over_threshold": _field(complexity, "functions_over_threshold"),
+        "cognitive_threshold": _field(cognitive, "threshold"),
+        "cognitive_over_threshold": _field(cognitive, "functions_over_threshold"),
+        "coverage_lines_percent": _field(coverage, "lines_percent"),
     }
