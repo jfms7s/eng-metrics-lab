@@ -285,6 +285,33 @@ def scan_python(repo: Path, exclude: list[str]) -> dict[str, int] | None:
     return {"unused_symbols": symbols, "unused_dependencies": unused_dependencies}
 
 
+def _read_go_fragment(path: Path) -> str | None:
+    """The fragment's text; None, with a warning, if it cannot be read or is blank."""
+    try:
+        text = path.read_text()
+    except OSError as exc:
+        warn(f"go fragment {path} could not be read ({type(exc).__name__}); skipped")
+        return None
+    if not text.strip():
+        warn(f"go fragment {path} is empty; skipped")
+        return None
+    return text
+
+
+def _count_go_unused(data: list, path: Path) -> int | None:
+    """Non-generated unreachable functions in a deadcode package list; None if malformed."""
+    try:
+        return sum(
+            1
+            for package in data
+            for func in package.get("Funcs") or []
+            if not func["Generated"]
+        )
+    except (TypeError, AttributeError, KeyError):
+        warn(f"go fragment {path} is not a deadcode report; skipped")
+        return None
+
+
 def parse_go_deadcode(path: Path) -> dict[str, int] | None:
     """Dead-code counts from a `deadcode -json` fragment; None if absent or unusable.
 
@@ -295,13 +322,8 @@ def parse_go_deadcode(path: Path) -> dict[str, int] | None:
     """
     if not path.exists():
         return None
-    try:
-        text = path.read_text()
-    except OSError as exc:
-        warn(f"go fragment {path} could not be read ({type(exc).__name__}); skipped")
-        return None
-    if not text.strip():
-        warn(f"go fragment {path} is empty; skipped")
+    text = _read_go_fragment(path)
+    if text is None:
         return None
     try:
         data = json.loads(text)
@@ -313,17 +335,8 @@ def parse_go_deadcode(path: Path) -> dict[str, int] | None:
     if not isinstance(data, list):
         warn(f"go fragment {path} is not a deadcode report; skipped")
         return None
-    try:
-        unused = sum(
-            1
-            for package in data
-            for func in package.get("Funcs") or []
-            if not func["Generated"]
-        )
-    except (TypeError, AttributeError, KeyError):
-        warn(f"go fragment {path} is not a deadcode report; skipped")
-        return None
-    return {"unused_symbols": unused}
+    unused = _count_go_unused(data, path)
+    return None if unused is None else {"unused_symbols": unused}
 
 
 def merge_dead_code(parts: list[dict[str, int] | None]) -> dict | None:

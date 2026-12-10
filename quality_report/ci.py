@@ -28,6 +28,9 @@ class RunContext:
     run: int | str | None
 
 
+_CONTEXT_KEYS = ("repo", "commit", "branch", "ci_system", "run")
+
+
 def _git(repo_path: Path, *args: str) -> str | None:
     result = run_tool(["git", *args], cwd=repo_path, timeout=30)
     if result is None or result.returncode != 0:
@@ -56,17 +59,17 @@ def _ci_fields(env: Mapping[str, str]) -> dict[str, str | None]:
     return {}
 
 
+def _context_fields(env: Mapping[str, str]) -> dict[str, str | None]:
+    """Each context field from its QUALITY_* override, else from the CI environment."""
+    ci = _ci_fields(env)
+    return {
+        key: env.get(f"QUALITY_{key.upper()}") or ci.get(key) for key in _CONTEXT_KEYS
+    }
+
+
 def resolve_context(env: Mapping[str, str], repo_path: Path) -> RunContext:
     """QUALITY_* overrides, then Woodpecker, then GitHub, then local git for what is still missing."""
-    ci = _ci_fields(env)
-    override = {
-        "repo": env.get("QUALITY_REPO"),
-        "commit": env.get("QUALITY_COMMIT"),
-        "branch": env.get("QUALITY_BRANCH"),
-        "ci_system": env.get("QUALITY_CI_SYSTEM"),
-        "run": env.get("QUALITY_RUN"),
-    }
-    fields = {key: override[key] or ci.get(key) for key in override}
+    fields = _context_fields(env)
 
     repo = fields["repo"] or repo_path.resolve().name
     commit = fields["commit"] or _git(repo_path, "rev-parse", "HEAD")
