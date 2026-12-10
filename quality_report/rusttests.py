@@ -60,45 +60,73 @@ def mask(src: str) -> str:
     nest, as in Rust; a lifetime (`'a`) is not a char literal and stays.
     """
     out = list(src)
-    n = len(src)
-
-    def blank(start: int, end: int) -> None:
-        for k in range(start, end):
-            if out[k] != "\n":
-                out[k] = " "
-
-    i = 0
+    i, n = 0, len(src)
     while i < n:
-        c = src[i]
-        if src.startswith("//", i):
-            end = src.find("\n", i)
-            end = n if end < 0 else end
-        elif src.startswith("/*", i):
-            depth, end = 1, i + 2
-            while end < n and depth:
-                if src.startswith("/*", end):
-                    depth, end = depth + 1, end + 2
-                elif src.startswith("*/", end):
-                    depth, end = depth - 1, end + 2
-                else:
-                    end += 1
-        elif c in "bcr" and (raw := _raw_string_at(src, i)) is not None:
-            closing = '"' + raw.group(1)
-            end = src.find(closing, raw.end())
-            end = n if end < 0 else end + len(closing)
-        elif c == '"':
-            end = i + 1
-            while end < n and src[end] != '"':
-                end += 2 if src[end] == "\\" else 1
-            end = min(end + 1, n)
-        elif c == "'" and (char := _CHAR.match(src, i)) is not None:
-            end = char.end()
-        else:
+        end = _literal_end(src, i)
+        if end is None:
             i += 1
             continue
-        blank(i, end)
+        for k in range(i, end):
+            if out[k] != "\n":
+                out[k] = " "
         i = end
     return "".join(out)
+
+
+def _literal_end(src: str, i: int) -> int | None:
+    """End offset of the comment or literal starting at `i`, or None if none starts there."""
+    c = src[i]
+    if c == "/":
+        return _comment_end(src, i)
+    if c in "bcr":
+        return _raw_string_end(src, i)
+    if c == '"':
+        return _string_end(src, i)
+    if c == "'":
+        char = _CHAR.match(src, i)
+        return None if char is None else char.end()
+    return None
+
+
+def _comment_end(src: str, i: int) -> int | None:
+    """End of the line or block comment starting at `i` (a `/`), if one does."""
+    if src.startswith("//", i):
+        end = src.find("\n", i)
+        return len(src) if end < 0 else end
+    if src.startswith("/*", i):
+        return _block_comment_end(src, i)
+    return None
+
+
+def _block_comment_end(src: str, i: int) -> int:
+    """End of the block comment at `i`; block comments nest, as in Rust."""
+    depth, end, n = 1, i + 2, len(src)
+    while end < n and depth:
+        if src.startswith("/*", end):
+            depth, end = depth + 1, end + 2
+        elif src.startswith("*/", end):
+            depth, end = depth - 1, end + 2
+        else:
+            end += 1
+    return end
+
+
+def _raw_string_end(src: str, i: int) -> int | None:
+    """End of the raw string literal starting at `i`, if one does."""
+    raw = _raw_string_at(src, i)
+    if raw is None:
+        return None
+    closing = '"' + raw.group(1)
+    end = src.find(closing, raw.end())
+    return len(src) if end < 0 else end + len(closing)
+
+
+def _string_end(src: str, i: int) -> int:
+    """End of the string literal whose opening quote is at `i`."""
+    end, n = i + 1, len(src)
+    while end < n and src[end] != '"':
+        end += 2 if src[end] == "\\" else 1
+    return min(end + 1, n)
 
 
 def _raw_string_at(src: str, i: int) -> re.Match[str] | None:
@@ -296,13 +324,13 @@ def _inline_parents(offset: int, masked: str, pairs: dict[int, int]) -> list[str
     return parents
 
 
-def scan_source(src: str) -> _FileScan:
-    """Test line ranges and out-of-line module declarations of one Rust source file."""
-    masked = mask(src)
-    pairs = _bracket_pairs(masked)
-    lines = _Lines(src)
-    attributes = _attributes(src, masked, pairs)
-
+def _inner_test_scopes(
+    attributes: list[_Attribute],
+    masked: str,
+    pairs: dict[int, int],
+    lines: _Lines,
+) -> tuple[bool, list[tuple[int, int]]]:
+    """Whether a top-level inner `#![cfg(test)]` marks the file, and the block ranges of the others."""
     whole_file = False
     ranges: list[tuple[int, int]] = []
     for attr in attributes:
@@ -312,13 +340,16 @@ def scan_source(src: str) -> _FileScan:
                 whole_file = True
             else:
                 ranges.append((lines.of(braces[-1]), lines.of(pairs[braces[-1]])))
+    return whole_file, ranges
 
-    groups = _group_attributes(attributes, masked)
-    for item, attrs in groups.items():
-        if any(is_test_attribute(a.content) for a in attrs):
-            end = _item_end(masked, item, pairs)
-            ranges.append((lines.of(attrs[0].start), lines.of(end)))
 
+def _mod_decls(
+    masked: str,
+    pairs: dict[int, int],
+    lines: _Lines,
+    groups: dict[int, list[_Attribute]],
+) -> list[_ModDecl]:
+    """Every `mod x;` declaration, with its `#[path]` and enclosing inline modules."""
     decls = []
     for match in _MOD_DECL.finditer(masked):
         attrs = groups.get(match.start(), [])
@@ -333,7 +364,23 @@ def scan_source(src: str) -> _FileScan:
                 inline_parents=_inline_parents(match.start(), masked, pairs),
             )
         )
-    return _FileScan(whole_file, ranges, decls)
+    return decls
+
+
+def scan_source(src: str) -> _FileScan:
+    """Test line ranges and out-of-line module declarations of one Rust source file."""
+    masked = mask(src)
+    pairs = _bracket_pairs(masked)
+    lines = _Lines(src)
+    attributes = _attributes(src, masked, pairs)
+
+    whole_file, ranges = _inner_test_scopes(attributes, masked, pairs, lines)
+    groups = _group_attributes(attributes, masked)
+    for item, attrs in groups.items():
+        if any(is_test_attribute(a.content) for a in attrs):
+            end = _item_end(masked, item, pairs)
+            ranges.append((lines.of(attrs[0].start), lines.of(end)))
+    return _FileScan(whole_file, ranges, _mod_decls(masked, pairs, lines, groups))
 
 
 def _rust_files(repo: Path, exclude: list[str]) -> list[str]:
@@ -395,18 +442,21 @@ def _targets(rel: str, decl: _ModDecl, files: set[str]) -> list[str]:
     return [path for path in normalised if path in files]
 
 
-def find_rust_test_code(repo: Path, exclude: list[str]) -> RustTestCode:
-    """Test files and test line ranges of every non-excluded Rust file in `repo`."""
-    rel_files = _rust_files(repo, exclude)
-    file_set = set(rel_files)
-    crates = _crate_roots(repo, exclude)
+def _scan_files(repo: Path, rel_files: list[str]) -> dict[str, _FileScan]:
+    """Scan each file; an unreadable one is warned about and left out."""
     scans: dict[str, _FileScan] = {}
     for rel in rel_files:
         try:
             scans[rel] = scan_source((repo / rel).read_text(errors="replace"))
         except OSError as exc:
             warn(f"{rel} is unreadable ({type(exc).__name__}); its test code counts")
+    return scans
 
+
+def _test_files(
+    scans: dict[str, _FileScan], crates: list[PurePosixPath], file_set: set[str]
+) -> set[str]:
+    """Files that are test code throughout: inner `cfg(test)`, `tests/`, and test modules."""
     test_files = {
         rel
         for rel, scan in scans.items()
@@ -416,16 +466,30 @@ def find_rust_test_code(repo: Path, exclude: list[str]) -> RustTestCode:
         for decl in scan.mod_decls:
             if any(start <= decl.line <= end for start, end in scan.ranges):
                 test_files.update(_targets(rel, decl, file_set))
-    # Every module below a test module is test code too.
+    _add_submodules(test_files, scans, file_set)
+    return test_files
+
+
+def _add_submodules(
+    test_files: set[str], scans: dict[str, _FileScan], file_set: set[str]
+) -> None:
+    """Add, in place, every module below a test module: it is test code too."""
     queue = list(test_files)
     while queue:
         rel = queue.pop()
-        for decl in scans[rel].mod_decls if rel in scans else ():
+        scan = scans.get(rel)
+        for decl in scan.mod_decls if scan else ():
             for target in _targets(rel, decl, file_set):
                 if target not in test_files:
                     test_files.add(target)
                     queue.append(target)
 
+
+def find_rust_test_code(repo: Path, exclude: list[str]) -> RustTestCode:
+    """Test files and test line ranges of every non-excluded Rust file in `repo`."""
+    rel_files = _rust_files(repo, exclude)
+    scans = _scan_files(repo, rel_files)
+    test_files = _test_files(scans, _crate_roots(repo, exclude), set(rel_files))
     ranges = {
         rel: scan.ranges
         for rel, scan in scans.items()
