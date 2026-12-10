@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from quality_report.detect import is_excluded, language_of
-from quality_report.rusttests import find_rust_test_code
+from quality_report.rusttests import RustTestCode, find_rust_test_code
 from quality_report.tools import warn
 
 FRAGMENT_DIR = ".quality"
@@ -64,6 +64,41 @@ def _hits(value: str) -> int:
     return 0 if value == "-" else int(value)
 
 
+def _add_da(current: FileCoverage, value: str) -> None:
+    """Fold a `DA:line,hits[,checksum]` record into `current`, keeping the max."""
+    fields = value.split(",")
+    line = int(fields[0])
+    current.lines[line] = max(current.lines.get(line, 0), int(fields[1]))
+
+
+def _add_brda(current: FileCoverage, value: str) -> None:
+    """Fold a `BRDA:line,block,branch,taken` record into `current`, keeping the max."""
+    # lcov 2.x may name the branch with an expression that contains commas, so only
+    # the last field splits.
+    key, _, taken = value.rpartition(",")
+    if key.count(",") < 2:
+        raise ValueError("expected line,block,branch,taken")
+    current.branches[key] = max(current.branches.get(key, 0), _hits(taken))
+
+
+_LCOV_RECORDS: dict[str, Callable[[FileCoverage, str], None]] = {
+    "DA": _add_da,
+    "BRDA": _add_brda,
+}
+
+
+def _add_lcov_record(
+    current: FileCoverage | None, tag: str, value: str, number: int
+) -> None:
+    """Apply one `DA`/`BRDA` record to the open SF record; ValueError if malformed."""
+    if current is None:
+        raise ValueError(f"lcov line {number}: {tag} outside an SF record")
+    try:
+        _LCOV_RECORDS[tag](current, value)
+    except (IndexError, ValueError) as exc:
+        raise ValueError(f"lcov line {number}: bad {tag} record ({exc})") from exc
+
+
 def parse_lcov(text: str) -> dict[str, FileCoverage]:
     """Files to coverage from `SF`, `DA` and `BRDA` records; repeated files merge by max.
 
@@ -83,28 +118,8 @@ def parse_lcov(text: str) -> dict[str, FileCoverage]:
             if current is not None:
                 _merge_file(files, source, current)
             current = None
-        elif tag in ("DA", "BRDA"):
-            if current is None:
-                raise ValueError(f"lcov line {number}: {tag} outside an SF record")
-            try:
-                if tag == "DA":
-                    fields = value.split(",")
-                    current.lines[int(fields[0])] = max(
-                        current.lines.get(int(fields[0]), 0), int(fields[1])
-                    )
-                else:
-                    # line,block,branch,taken; lcov 2.x may name the branch with an
-                    # expression that contains commas, so only the last field splits.
-                    key, _, taken = value.rpartition(",")
-                    if key.count(",") < 2:
-                        raise ValueError("expected line,block,branch,taken")
-                    current.branches[key] = max(
-                        current.branches.get(key, 0), _hits(taken)
-                    )
-            except (IndexError, ValueError) as exc:
-                raise ValueError(
-                    f"lcov line {number}: bad {tag} record ({exc})"
-                ) from exc
+        elif tag in _LCOV_RECORDS:
+            _add_lcov_record(current, tag, value, number)
     if current is not None:
         raise ValueError("lcov ends inside an SF record (no end_of_record)")
     return files
@@ -154,28 +169,36 @@ def _module_path(go_mod: Path) -> str | None:
     return None
 
 
-def go_module_roots(repo: Path, exclude: list[str]) -> dict[str, str]:
-    """Module path to repo-relative directory (`""` for the root) for every go.mod.
+def _prune_go_dirs(rel_root: Path, dirs: list[str], exclude: list[str]) -> None:
+    """Narrow `dirs` (in place, sorted) to those `go` would walk and the report keeps."""
+    dirs[:] = sorted(
+        d for d in dirs if not _go_ignores(d) and not is_excluded(rel_root / d, exclude)
+    )
 
-    A module path declared by more than one go.mod is ambiguous: it is left out (with
-    a warning), so its files come out unmatched instead of mapped to a guess.
-    """
+
+def _find_go_modules(repo: Path, exclude: list[str]) -> dict[str, list[str]]:
+    """Module path to the repo-relative directories of the go.mod files declaring it."""
     found: dict[str, list[str]] = {}
     for root, dirs, names in os.walk(repo):
         rel_root = Path(root).relative_to(repo)
-        dirs[:] = sorted(
-            d
-            for d in dirs
-            if not _go_ignores(d) and not is_excluded(rel_root / d, exclude)
-        )
+        _prune_go_dirs(rel_root, dirs, exclude)
         if "go.mod" not in names or is_excluded(rel_root / "go.mod", exclude):
             continue
         module = _module_path(Path(root) / "go.mod")
         if module is not None:
             directory = "" if rel_root == Path() else rel_root.as_posix()
             found.setdefault(module, []).append(directory)
+    return found
+
+
+def go_module_roots(repo: Path, exclude: list[str]) -> dict[str, str]:
+    """Module path to repo-relative directory (`""` for the root) for every go.mod.
+
+    A module path declared by more than one go.mod is ambiguous: it is left out (with
+    a warning), so its files come out unmatched instead of mapped to a guess.
+    """
     roots: dict[str, str] = {}
-    for module, directories in found.items():
+    for module, directories in _find_go_modules(repo, exclude).items():
         if len(directories) > 1:
             listed = ", ".join(d or "." for d in directories)
             warn(
@@ -214,6 +237,25 @@ def _go_module(rel: str, go_modules: Mapping[str, str]) -> str | None:
     return None
 
 
+def _go_candidates(raw: str, go_modules: Mapping[str, str]) -> Iterator[str]:
+    """The one reading of a Go import path: its module's directory plus the rest."""
+    rel = _inside(raw)
+    module = None if rel is None else _go_module(rel, go_modules)
+    if module is None:
+        return
+    mapped = _inside(posixpath.join(go_modules[module], rel[len(module) + 1 :]))
+    if mapped is not None:
+        yield mapped
+
+
+def _absolute_candidates(raw: str, repo: Path, prefixes: list[str]) -> Iterator[str]:
+    """Readings of an absolute path under the repo root, then under each prefix."""
+    for root in (str(repo.absolute()), str(repo.resolve()), *prefixes):
+        rel = _under(raw, root) if root else None
+        if rel is not None:
+            yield rel
+
+
 def _candidates(
     raw: str,
     repo: Path,
@@ -228,22 +270,13 @@ def _candidates(
     a module in `go_modules`, never as a literal relative or absolute path.
     """
     if go:
+        yield from _go_candidates(raw, go_modules)
+    elif raw.startswith("/"):
+        yield from _absolute_candidates(raw, repo, prefixes)
+    else:
         rel = _inside(raw)
-        module = None if rel is None else _go_module(rel, go_modules)
-        if module is not None:
-            mapped = _inside(posixpath.join(go_modules[module], rel[len(module) + 1 :]))
-            if mapped is not None:
-                yield mapped
-        return
-    if raw.startswith("/"):
-        for root in (str(repo.absolute()), str(repo.resolve()), *prefixes):
-            rel = _under(raw, root) if root else None
-            if rel is not None:
-                yield rel
-        return
-    rel = _inside(raw)
-    if rel is not None:
-        yield rel
+        if rel is not None:
+            yield rel
 
 
 def normalize_path(
@@ -328,6 +361,81 @@ def _read_language(repo: Path, language: str) -> dict[str, FileCoverage] | None:
     return merged
 
 
+def _match_language(
+    language: str,
+    data: dict[str, FileCoverage],
+    repo: Path,
+    prefixes: list[str],
+    modules: Mapping[str, str],
+    exclude: list[str],
+    files: dict[str, FileCoverage],
+    unmatched: set[str],
+) -> bool:
+    """Fold one language's raw-path coverage into `files`, collecting `unmatched` paths.
+
+    Returns whether any instrumented line of the language matched a kept repo file.
+    """
+    matched_lines = False
+    for raw, cov in data.items():
+        rel = normalize_path(raw, repo, prefixes, modules, go=language == "go")
+        if rel is None:
+            if not _excluded_elsewhere(raw, language, repo, prefixes, modules, exclude):
+                unmatched.add(raw)
+        elif not is_excluded(Path(rel), exclude):
+            _merge_file(files, rel, cov)
+            matched_lines = matched_lines or bool(cov.lines)
+    return matched_lines
+
+
+def _warn_unmatched(unmatched: set[str]) -> None:
+    """Say how many coverage paths named no repo file, if any."""
+    if unmatched:
+        warn(
+            f"{len(unmatched)} coverage file(s) name no file in the repo; "
+            "counted in coverage.unmatched_files"
+        )
+
+
+def _warn_silent(silent: list[str]) -> None:
+    """Say which languages matched no instrumented line.
+
+    Such a language would leave a total over the other languages while still listing
+    it: a plausible wrong number, so the caller nulls the coverage.
+    """
+    for language in silent:
+        warn(
+            f"{language} coverage matched no file in the repo "
+            "(no instrumented line); coverage null"
+        )
+
+
+def _read_languages(
+    repo: Path, covered: list[str]
+) -> dict[str, dict[str, FileCoverage]] | None:
+    """Every covered language's raw coverage; None if any has no usable fragment.
+
+    All languages are read (so each warns) before the verdict.
+    """
+    per_language = {lang: _read_language(repo, lang) for lang in covered}
+    if any(data is None for data in per_language.values()):
+        return None
+    return per_language
+
+
+def _split_languages(
+    languages: list[str], expected: list[str] | None
+) -> tuple[list[str], list[str]]:
+    """The detected languages expected to have coverage, and the rest."""
+    covered = [lang for lang in languages if expected is None or lang in expected]
+    return covered, [lang for lang in languages if lang not in covered]
+
+
+def _path_prefixes(repo: Path, env: Mapping[str, str]) -> list[str]:
+    """Absolute roots a coverage path may sit under: the repo and any host workspace."""
+    prefixes = [str(repo.resolve())] + [env.get(var, "") for var in HOST_WORKSPACE_VARS]
+    return [p for p in prefixes if p]
+
+
 def load_coverage(
     repo: Path,
     languages: list[str],
@@ -344,18 +452,16 @@ def load_coverage(
     fragment, when nothing is expected, or when no instrumented line of some expected
     language matched a repo file.
     """
-    covered = [lang for lang in languages if expected is None or lang in expected]
-    untested = [lang for lang in languages if lang not in covered]
+    covered, untested = _split_languages(languages, expected)
     if not covered:
         warn("no language is expected to have coverage; coverage null")
         return None
 
-    per_language = {lang: _read_language(repo, lang) for lang in covered}
-    if any(data is None for data in per_language.values()):
+    per_language = _read_languages(repo, covered)
+    if per_language is None:
         return None
 
-    prefixes = [str(repo.resolve())] + [env.get(var, "") for var in HOST_WORKSPACE_VARS]
-    prefixes = [p for p in prefixes if p]
+    prefixes = _path_prefixes(repo, env)
     go_modules = go_module_roots(repo, exclude) if "go" in covered else {}
 
     files: dict[str, FileCoverage] = {}
@@ -363,52 +469,50 @@ def load_coverage(
     silent: list[str] = []
     for language, data in per_language.items():
         modules = go_modules if language == "go" else {}
-        matched_lines = False
-        for raw, cov in data.items():
-            rel = normalize_path(raw, repo, prefixes, modules, go=language == "go")
-            if rel is not None:
-                if not is_excluded(Path(rel), exclude):
-                    _merge_file(files, rel, cov)
-                    matched_lines = matched_lines or bool(cov.lines)
-            elif not _excluded_elsewhere(
-                raw, language, repo, prefixes, modules, exclude
-            ):
-                unmatched.add(raw)
-        if not matched_lines:
+        if not _match_language(
+            language, data, repo, prefixes, modules, exclude, files, unmatched
+        ):
             silent.append(language)
-
     test_files: set[str] = set()
     test_lines_excluded = None
     if "rust" in covered:
         test_files, test_lines_excluded = _drop_rust_test_code(files, repo, exclude)
 
-    if unmatched:
-        warn(
-            f"{len(unmatched)} coverage file(s) name no file in the repo; "
-            "counted in coverage.unmatched_files"
-        )
+    _warn_unmatched(unmatched)
+    _warn_silent(silent)
     if silent:
-        # A language whose fragment matched nothing would leave a total over the
-        # other languages while still listing it: a plausible wrong number.
-        for language in silent:
-            warn(
-                f"{language} coverage matched no file in the repo "
-                "(no instrumented line); coverage null"
-            )
         return None
     return CoverageData(
         files=files,
         languages=covered,
         untested_languages=untested,
-        branch_languages=[
-            lang
-            for lang, data in per_language.items()
-            if any(cov.branches for cov in data.values())
-        ],
+        branch_languages=_branch_languages(per_language),
         unmatched_files=len(unmatched),
         test_files=test_files,
         test_lines_excluded=test_lines_excluded,
     )
+
+
+def _branch_languages(per_language: Mapping[str, dict[str, FileCoverage]]) -> list[str]:
+    """The languages whose fragments carry any branch data, in `per_language` order."""
+    return [
+        lang
+        for lang, data in per_language.items()
+        if any(cov.branches for cov in data.values())
+    ]
+
+
+def _strip_test_lines(cov: FileCoverage, path: str, test_code: RustTestCode) -> int:
+    """Remove the test lines (and branches on them) of one file; return lines removed."""
+    test_lines = {n for n in cov.lines if test_code.is_test_line(path, n)}
+    cov.lines = {n: h for n, h in cov.lines.items() if n not in test_lines}
+    test_line_keys = {str(n) for n in test_lines}
+    cov.branches = {
+        key: hits
+        for key, hits in cov.branches.items()
+        if key.split(",", 1)[0].strip() not in test_line_keys
+    }
+    return len(test_lines)
 
 
 def _drop_rust_test_code(
@@ -423,25 +527,20 @@ def _drop_rust_test_code(
     test_code = find_rust_test_code(repo, exclude)
     removed = 0
     for path in [p for p in files if language_of(p) == "rust"]:
-        cov = files[path]
         if path in test_code.files:
-            removed += len(cov.lines)
-            del files[path]
-            continue
-        test_lines = {n for n in cov.lines if test_code.is_test_line(path, n)}
-        removed += len(test_lines)
-        cov.lines = {n: h for n, h in cov.lines.items() if n not in test_lines}
-        test_line_keys = {str(n) for n in test_lines}
-        cov.branches = {
-            key: hits
-            for key, hits in cov.branches.items()
-            if key.split(",", 1)[0].strip() not in test_line_keys
-        }
+            removed += len(files.pop(path).lines)
+        else:
+            removed += _strip_test_lines(files[path], path, test_code)
     return test_code.files, removed
 
 
 def _percent(part: int, whole: int) -> float | None:
     return round(100 * part / whole, 2) if whole else None
+
+
+def _count_hit(hits: list[int]) -> int:
+    """How many of `hits` are above zero."""
+    return sum(1 for h in hits if h > 0)
 
 
 def summarize_coverage(data: CoverageData | None) -> dict | None:
@@ -450,11 +549,9 @@ def summarize_coverage(data: CoverageData | None) -> dict | None:
         return None
     lines = [hits for cov in data.files.values() for hits in cov.lines.values()]
     branches = [hits for cov in data.files.values() for hits in cov.branches.values()]
-    lines_covered = sum(1 for hits in lines if hits > 0)
+    lines_covered = _count_hit(lines)
     branches_percent = (
-        _percent(sum(1 for hits in branches if hits > 0), len(branches))
-        if data.branch_languages
-        else None
+        _percent(_count_hit(branches), len(branches)) if data.branch_languages else None
     )
     block = {
         "lines_percent": _percent(lines_covered, len(lines)),
