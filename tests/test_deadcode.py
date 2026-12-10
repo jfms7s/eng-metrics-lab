@@ -346,7 +346,7 @@ def _stub_tool(monkeypatch, rc, stdout="", stderr="", *, report=None):
 
     calls = []
 
-    def fake(args, **kwargs):
+    def fake(args, **_kwargs):
         calls.append(args)
         if report is not None:
             Path(args[args.index("--json-output") + 1]).write_text(report)
@@ -500,3 +500,60 @@ def test_parse_go_deadcode_unusable_is_none(tmp_path, content):
     path = tmp_path / "deadcode-go.json"
     path.write_text(content)
     assert parse_go_deadcode(path) is None
+
+
+def _go_fragment(tmp_path, content):
+    path = tmp_path / "deadcode-go.json"
+    path.write_text(content)
+    return path
+
+
+def test_parse_go_deadcode_counts_across_packages_and_skips_generated(tmp_path):
+    report = [
+        {"Funcs": [{"Generated": False}, {"Generated": True}]},
+        {"Funcs": None},
+        {},
+        {"Funcs": [{"Generated": False}, {"Generated": False}]},
+    ]
+    path = _go_fragment(tmp_path, json.dumps(report))
+    assert parse_go_deadcode(path) == {"unused_symbols": 3}
+
+
+def test_parse_go_deadcode_empty_list_is_zero(tmp_path):
+    assert parse_go_deadcode(_go_fragment(tmp_path, "[]")) == {"unused_symbols": 0}
+
+
+@pytest.mark.parametrize(
+    ("content", "reason"),
+    [
+        ("", "is empty"),
+        (" \n", "is empty"),
+        ("not json", "is not valid JSON (JSONDecodeError)"),
+        ("{}", "is not a deadcode report"),
+        ('"text"', "is not a deadcode report"),
+        ("[1]", "is not a deadcode report"),
+        ('[{"Funcs": 5}]', "is not a deadcode report"),
+        ('[{"Funcs": [{}]}]', "is not a deadcode report"),
+        ('[{"Funcs": [1]}]', "is not a deadcode report"),
+    ],
+)
+def test_parse_go_deadcode_warns_with_reason(tmp_path, capsys, content, reason):
+    path = _go_fragment(tmp_path, content)
+    assert parse_go_deadcode(path) is None
+    assert capsys.readouterr().err == (
+        f"quality-report: warning: go fragment {path} {reason}; skipped\n"
+    )
+
+
+def test_parse_go_deadcode_missing_and_clean_run_are_silent(tmp_path, capsys):
+    assert parse_go_deadcode(tmp_path / "absent.json") is None
+    assert parse_go_deadcode(_go_fragment(tmp_path, "null")) == {"unused_symbols": 0}
+    assert capsys.readouterr().err == ""
+
+
+def test_parse_go_deadcode_unreadable_warns(tmp_path, capsys):
+    assert parse_go_deadcode(tmp_path) is None  # a directory: exists, cannot be read
+    assert capsys.readouterr().err == (
+        f"quality-report: warning: go fragment {tmp_path} could not be read "
+        "(IsADirectoryError); skipped\n"
+    )

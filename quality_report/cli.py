@@ -13,6 +13,7 @@ import psycopg
 
 from quality_report import feedback, ratchet, store
 from quality_report import report as report_run
+from quality_report.tools import run_subcommand
 
 BASELINE_SCHEMA = 1
 
@@ -160,8 +161,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _build_parser().parse_args(argv)
-    return args.func(args)
+    return run_subcommand(_build_parser(), argv)
 
 
 if __name__ == "__main__":

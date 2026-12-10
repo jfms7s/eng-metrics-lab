@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import subprocess
 import sys
 from pathlib import Path
@@ -35,3 +36,9 @@ def run_tool(
     except OSError as exc:
         warn(f"{name} could not run ({exc}); skipped")
     return None
+
+
+def run_subcommand(parser: argparse.ArgumentParser, argv: list[str] | None) -> int:
+    """Parse `argv` and run the chosen subcommand's `func`; its return is the exit code."""
+    args = parser.parse_args(argv)
+    return args.func(args)

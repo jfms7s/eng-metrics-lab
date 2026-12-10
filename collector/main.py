@@ -32,7 +32,7 @@ from collector.hotspots import (
 )
 from collector.migrate import migrate
 from quality_report.store import connect, insert_report
-from quality_report.tools import warn
+from quality_report.tools import run_subcommand, warn
 
 DEFAULT_LOOKBACK_DAYS = 3
 
@@ -61,53 +61,56 @@ def _check_trusted(repo: str, artifact: Artifact, report: dict | None = None) ->
         raise _Rejected("report commit differs from the run's commit")
 
 
+def _store_artifact(conn, session, owner: str, repo: str, artifact: Artifact) -> bool:
+    """Vet, download, re-vet and insert one artifact; True if it was newly stored."""
+    _check_trusted(repo, artifact)
+    report = download_report(session, owner, repo, artifact.id)
+    _check_trusted(repo, artifact, report)
+    return insert_report(conn, report)
+
+
+def _request_failure(exc: Exception) -> str:
+    """Class (and HTTP status, if any) of `exc`; its message may carry a URL or payload fragment."""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    return type(exc).__name__ + (f", HTTP {status}" if status else "")
+
+
+def _collect_artifact(conn, session, owner: str, repo: str, artifact: Artifact) -> str:
+    """Process one artifact; return the CollectStats field to count (a failure never escapes)."""
+    try:
+        stored = _store_artifact(conn, session, owner, repo, artifact)
+    except _Rejected as exc:
+        # Fork artifacts recur every night, so a rejection is reported but never fails the run.
+        warn(f"{repo}: artifact {artifact.id} rejected ({exc})")
+        return "rejected"
+    except psycopg.OperationalError:
+        raise  # connection-level failure: fatal for the run, handled in _cmd_collect
+    except psycopg.Error as exc:
+        # A report the database rejects (bad value, constraint) must not poison the run.
+        conn.rollback()
+        warn(f"{repo}: artifact {artifact.id} failed ({_db_error(exc)})")
+        return "failed"
+    except BadReportError as exc:
+        # The collector writes these messages itself and never puts content in them.
+        warn(f"{repo}: artifact {artifact.id} failed (BadReportError: {exc})")
+        return "failed"
+    except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
+        warn(f"{repo}: artifact {artifact.id} failed ({_request_failure(exc)})")
+        return "failed"
+    except Exception as exc:  # noqa: BLE001 - deliberate per-artifact backstop
+        # Anything unforeseen fails this artifact only, never the remaining repos.
+        warn(f"{repo}: artifact {artifact.id} failed ({type(exc).__name__})")
+        return "failed"
+    return "inserted" if stored else "skipped"
+
+
 def _collect_repo(
     conn, session, owner: str, repo: str, since: datetime
 ) -> CollectStats:
     stats = CollectStats()
     for artifact in list_report_artifacts(session, owner, repo, since):
-        try:
-            _check_trusted(repo, artifact)
-            report = download_report(session, owner, repo, artifact.id)
-            _check_trusted(repo, artifact, report)
-            stored = insert_report(conn, report)
-        except _Rejected as exc:
-            # Fork artifacts recur every night, so a rejection is reported but never fails the run.
-            warn(f"{repo}: artifact {artifact.id} rejected ({exc})")
-            stats.rejected += 1
-            continue
-        except psycopg.OperationalError:
-            raise  # connection-level failure: fatal for the run, handled in _cmd_collect
-        except psycopg.Error as exc:
-            # A report the database rejects (bad value, constraint) must not poison the run.
-            conn.rollback()
-            warn(f"{repo}: artifact {artifact.id} failed ({_db_error(exc)})")
-            stats.failed += 1
-            continue
-        except BadReportError as exc:
-            # The collector writes these messages itself and never puts content in them.
-            warn(f"{repo}: artifact {artifact.id} failed (BadReportError: {exc})")
-            stats.failed += 1
-            continue
-        except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
-            # Message may carry a URL or payload fragment; keep to class (and status, if any).
-            status = getattr(getattr(exc, "response", None), "status_code", None)
-            warn(
-                f"{repo}: artifact {artifact.id} failed ({type(exc).__name__}"
-                + (f", HTTP {status}" if status else "")
-                + ")"
-            )
-            stats.failed += 1
-            continue
-        except Exception as exc:  # noqa: BLE001 - deliberate per-artifact backstop
-            # Anything unforeseen fails this artifact only, never the remaining repos.
-            warn(f"{repo}: artifact {artifact.id} failed ({type(exc).__name__})")
-            stats.failed += 1
-            continue
-        if stored:
-            stats.inserted += 1
-        else:
-            stats.skipped += 1
+        outcome = _collect_artifact(conn, session, owner, repo, artifact)
+        setattr(stats, outcome, getattr(stats, outcome) + 1)
     return stats
 
 
@@ -288,8 +291,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _build_parser().parse_args(argv)
-    return args.func(args)
+    return run_subcommand(_build_parser(), argv)
 
 
 if __name__ == "__main__":
