@@ -291,3 +291,39 @@ def test_make_baseline_includes_new_keys():
     assert empty["cognitive_threshold"] is None
     assert empty["cognitive_over_threshold"] is None
     assert empty["coverage_lines_percent"] is None
+
+
+def test_make_baseline_key_order_and_independent_nulls():
+    now = datetime(2026, 1, 1, 23, 59, 59, tzinfo=UTC)
+    full = make_baseline(R(cognitive=COG(count=3), coverage=COV(70.0)), now)
+    assert list(full) == [
+        "schema",
+        "recorded_at",
+        "commit",
+        "duplication_percent",
+        "dead_code_total",
+        "complexity_threshold",
+        "functions_over_threshold",
+        "cognitive_threshold",
+        "cognitive_over_threshold",
+        "coverage_lines_percent",
+    ]
+    report = R(cognitive=COG(count=3), coverage=COV(70.0))
+    del report["complexity"]  # a missing section is null, like a None one
+    del report["duplication"]
+    report["dead_code"] = None
+    partial = make_baseline(report, now)
+    assert partial["complexity_threshold"] is None
+    assert partial["functions_over_threshold"] is None
+    assert partial["duplication_percent"] is None
+    assert partial["dead_code_total"] is None
+    assert partial["cognitive_over_threshold"] == 3
+    assert partial["coverage_lines_percent"] == 70.0
+    assert list(partial) == list(full)
+
+
+def test_make_baseline_recorded_at_is_utc():
+    from datetime import timedelta, timezone
+
+    now = datetime(2026, 1, 1, 1, 30, tzinfo=timezone(timedelta(hours=3)))
+    assert make_baseline(R(), now)["recorded_at"] == "2025-12-31T22:30:00Z"
