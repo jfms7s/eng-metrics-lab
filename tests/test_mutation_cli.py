@@ -197,9 +197,47 @@ def test_store_failure_is_a_warning_without_secrets(
     )
     assert cli.main(["mutation", "--store", str(cargo_dir)]) == 0
     out, err = capsys.readouterr()
-    assert json.loads(out)["score"] == 96.7 and "not stored" in err
-    assert "OperationalError" in err
+    assert json.loads(out)["score"] == 96.7
+    assert "mutation score not stored: OperationalError" in err
     assert "hunter2" not in out + err and "127.0.0.1" not in err
+
+
+@pytest.mark.parametrize(
+    "exc", [ValueError("bad dsn hunter2"), OSError("no route hunter2")]
+)
+def test_store_value_and_os_errors_are_warnings_with_class_only(
+    cargo_dir, woodpecker_env, monkeypatch, capsys, exc
+):
+    monkeypatch.setenv("QUALITY_DB_URL", "postgresql://u:hunter2@db/quality")
+
+    def boom(url):
+        raise exc
+
+    monkeypatch.setattr(store, "connect", boom)
+    assert cli.main(["mutation", "--store", str(cargo_dir)]) == 0
+    out, err = capsys.readouterr()
+    assert json.loads(out)["score"] == 96.7
+    assert err.strip().endswith(f"mutation score not stored: {type(exc).__name__}")
+    assert "hunter2" not in out + err
+
+
+def test_store_database_error_warning_names_class_and_sqlstate(
+    cargo_dir, woodpecker_env, monkeypatch, capsys
+):
+    class Rejected(psycopg.DataError):
+        sqlstate = "22003"
+
+    calls = _fake_store(monkeypatch, inserted=True)
+
+    def insert(conn, summary):
+        raise Rejected("out of range postgresql://u:hunter2@db/q")
+
+    monkeypatch.setattr(store, "insert_mutation_run", insert)
+    assert cli.main(["mutation", "--store", str(cargo_dir)]) == 0
+    err = capsys.readouterr().err
+    assert calls == []
+    assert err.strip().endswith("mutation score not stored: Rejected (sqlstate 22003)")
+    assert "hunter2" not in err
 
 
 def test_store_malformed_url_is_a_warning_without_secrets(

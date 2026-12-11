@@ -198,24 +198,42 @@ def _mutation_gate(
     return None
 
 
+def _known_refs(conn, repo: str) -> set[str] | None:
+    """The run_refs already stored for `repo`, or None if the database refused (warned).
+
+    A lost connection still ends the run, as in _guarded; anything else (a table missing
+    before the migration) fails this repo only.
+    """
+    try:
+        return stored_mutation_refs(conn, repo, CI_SYSTEM)
+    except psycopg.OperationalError:
+        raise
+    except psycopg.Error as exc:
+        conn.rollback()
+        warn(f"{repo}: stored mutation runs not readable ({_db_error(exc)})")
+        return None
+
+
 def collect_mutations(
     conn, session, owner: str, repo: str, since: datetime
 ) -> MutationStats:
     """Store each recent default-branch mutation score of `repo`; a CollectorError propagates."""
     branch = default_branch(session, owner, repo)
-    known = stored_mutation_refs(conn, repo, CI_SYSTEM)
+    known = _known_refs(conn, repo)
     stats = MutationStats()
-    artifacts = list_report_artifacts(
-        session, owner, repo, since, name=MUTATION_ARTIFACT
-    )
-    for artifact in artifacts:
-        outcome = _mutation_gate(repo, artifact, branch, known) or _guarded(
-            conn,
-            repo,
-            artifact,
-            partial(_store_mutation, conn, session, owner, repo, artifact),
-        )
-        setattr(stats, outcome, getattr(stats, outcome) + 1)
+    if known is None:
+        stats.failed = 1
+    else:
+        for artifact in list_report_artifacts(
+            session, owner, repo, since, name=MUTATION_ARTIFACT
+        ):
+            outcome = _mutation_gate(repo, artifact, branch, known) or _guarded(
+                conn,
+                repo,
+                artifact,
+                partial(_store_mutation, conn, session, owner, repo, artifact),
+            )
+            setattr(stats, outcome, getattr(stats, outcome) + 1)
     print(
         f"{repo} mutation inserted={stats.inserted} skipped={stats.skipped} "
         f"ignored={stats.ignored} rejected={stats.rejected} failed={stats.failed}"

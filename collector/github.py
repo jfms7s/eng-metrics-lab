@@ -270,9 +270,14 @@ def _result_members(archive: zipfile.ZipFile) -> list[tuple[zipfile.ZipInfo, str
     return members
 
 
+def _shown(name: str) -> str:
+    """A member name for a message: repr() so a newline can't forge a log line, cut to 80."""
+    return repr(name)[:80]
+
+
 def _read_part(archive: zipfile.ZipFile, info: zipfile.ZipInfo, tool: str) -> Part:
     """Parse one result file in memory; errors name the member, never its content."""
-    name = info.filename
+    name = _shown(info.filename)
     if info.compress_type not in _SUPPORTED_METHODS:
         raise BadReportError(f"{name} uses an unsupported compression method")
     if info.file_size > MAX_RESULT_BYTES:
@@ -285,7 +290,7 @@ def _read_part(archive: zipfile.ZipFile, info: zipfile.ZipInfo, tool: str) -> Pa
         tool, counts = parse_result(data, tool)
     except MutationParseError as exc:
         raise MutationParseError(f"{name}: {exc}") from None
-    return Part(name, tool, counts)
+    return Part(info.filename, tool, counts)
 
 
 def _read_mutation_zip(file: IO[bytes], artifact_id: int) -> list[Part]:

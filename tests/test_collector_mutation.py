@@ -6,6 +6,7 @@ import zipfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import psycopg
 import pytest
 import responses
 
@@ -307,11 +308,11 @@ def test_artifact_without_result_files_fails(summaries, capsys):
         (b"not a zip", "artifact 11 is not a readable zip (BadZipFile)"),
         (
             zip_of({"mutmut-cicd-stats.json": b"{broken"}),
-            "mutmut-cicd-stats.json is not valid JSON",
+            "'mutmut-cicd-stats.json' is not valid JSON",
         ),
         (
             zip_of({"mutmut-cicd-stats.json": b"[" * 200_000}),
-            "mutmut-cicd-stats.json is not valid JSON",
+            "'mutmut-cicd-stats.json' is not valid JSON",
         ),
     ],
 )
@@ -355,8 +356,83 @@ def test_wrong_shape_names_the_member_but_not_its_content(summaries, capsys):
     s = collect_mutations(None, session(), OWNER, REPO, since())
     assert counts(s) == (0, 0, 0, 0, 1)
     err = capsys.readouterr().err
-    assert "(MutationParseError: a/mutation.json:" in err
+    assert "(MutationParseError: 'a/mutation.json':" in err
     assert "password123" not in err and "secret_source" not in err
+
+
+@pytest.mark.parametrize(
+    "make_zip",
+    [
+        lambda name: zip_of({name: b"{broken"}),
+        lambda name: zip_of({name: b"{}"}),
+    ],
+)
+@responses.activate
+def test_member_names_in_warnings_cannot_forge_log_lines(summaries, capsys, make_zip):
+    name = "x\nquality-report: warning: forged" + "y" * 200 + "/outcomes.json"
+    add_repo(REPO, [artifact(11)], {11: make_zip(name)})
+    s = collect_mutations(None, session(), OWNER, REPO, since())
+    assert counts(s) == (0, 0, 0, 0, 1)
+    (warning,) = capsys.readouterr().err.splitlines()
+    assert "x\\nquality-report: warning: forged" in warning
+    assert repr(name)[:80] in warning and repr(name)[:81] not in warning
+
+
+@responses.activate
+def test_raw_member_name_is_kept_as_the_part_path(summaries):
+    name = "odd\tdir/mutmut-cicd-stats.json"
+    body = zip_of({name: fixture("mutmut/mutmut-cicd-stats.json")})
+    add_repo(REPO, [artifact(11)], {11: body})
+    collect_mutations(None, session(), OWNER, REPO, since())
+    assert [p["path"] for p in summaries[0]["parts"]] == [name]
+
+
+@responses.activate
+def test_default_branch_and_stored_refs_are_read_once_per_repo(monkeypatch, summaries):
+    refs_calls = []
+
+    def fake_refs(conn, repo, ci_system):
+        refs_calls.append(repo)
+        return {"13"}
+
+    monkeypatch.setattr(cmain, "stored_mutation_refs", fake_refs)
+    add_repo(
+        REPO,
+        [artifact(11), artifact(12), artifact(13), artifact(14, branch="pr")],
+        {11: cargo_zip(), 12: cargo_zip()},
+    )
+    s = collect_mutations(None, session(), OWNER, REPO, since())
+    assert counts(s) == (2, 1, 1, 0, 0)
+    assert refs_calls == [REPO]
+    lookups = [c for c in responses.calls if c.request.url == f"{API}/{REPO}"]
+    assert len(lookups) == 1
+
+
+@responses.activate
+def test_insert_database_error_rolls_back_and_the_next_artifact_is_stored(
+    monkeypatch, capsys
+):
+    class Rejected(psycopg.DataError):
+        sqlstate = "22003"
+
+    seen = []
+
+    def insert(conn, summary):
+        seen.append(summary["run_ref"])
+        if summary["run_ref"] == "11":
+            raise Rejected("value out of range postgresql://u:dbpass@h/q")
+        return True
+
+    monkeypatch.setattr(cmain, "insert_mutation_run", insert)
+    monkeypatch.setattr(cmain, "stored_mutation_refs", lambda *a: set())
+    conn = FakeConn()
+    add_repo(REPO, [artifact(11), artifact(12)], {11: cargo_zip(), 12: mutmut_zip()})
+    s = collect_mutations(conn, session(), OWNER, REPO, since())
+    assert counts(s) == (1, 0, 0, 0, 1)
+    assert seen == ["11", "12"] and conn.rollbacks == 1
+    err = capsys.readouterr().err
+    assert "artifact 11 failed (Rejected (sqlstate 22003))" in err
+    assert "dbpass" not in err
 
 
 # --- main ---
@@ -457,6 +533,52 @@ def test_default_branch_lookup_401_is_reported_and_never_leaks_the_token(capsys)
     assert f"{OTHER} mutation inserted=1" in captured.out
     assert TOKEN not in captured.out + captured.err
     assert "dbpass" not in captured.out + captured.err
+
+
+@responses.activate
+def test_stored_refs_database_error_fails_that_repo_and_the_run_continues(
+    monkeypatch, main_env, capsys
+):
+    class UndefinedTable(psycopg.errors.UndefinedTable):
+        sqlstate = "42P01"
+
+    conn = FakeConn()
+    monkeypatch.setattr(cmain, "connect", lambda url: conn)
+
+    def refs(c, repo, ci_system):
+        if repo == REPO:
+            raise UndefinedTable("relation mutation_runs postgresql://u:dbpass@h/q")
+        return set()
+
+    monkeypatch.setattr(cmain, "stored_mutation_refs", refs)
+    add_repo(REPO, [artifact(11)], {11: cargo_zip()})
+    add_repo(OTHER, [artifact(21)], {21: mutmut_zip()})
+    assert main(["collect"]) == 1
+    captured = capsys.readouterr()
+    assert (
+        f"{REPO} mutation inserted=0 skipped=0 ignored=0 rejected=0 failed=1"
+        in captured.out
+    )
+    assert f"{OTHER} mutation inserted=1" in captured.out
+    assert conn.rollbacks == 1
+    assert zip_calls() == [f"{API}/{OTHER}/actions/artifacts/21/zip"]
+    assert (
+        f"{REPO}: stored mutation runs not readable (UndefinedTable (sqlstate 42P01))"
+        in captured.err
+    )
+    assert "dbpass" not in captured.out + captured.err
+
+
+@responses.activate
+def test_stored_refs_connection_loss_still_ends_the_run(monkeypatch, main_env, capsys):
+    def refs(c, repo, ci_system):
+        raise psycopg.OperationalError("server closed postgresql://u:dbpass@h/q")
+
+    monkeypatch.setattr(cmain, "stored_mutation_refs", refs)
+    add_repo(REPO, [artifact(11)], {11: cargo_zip()})
+    assert main(["collect"]) == 1
+    err = capsys.readouterr().err
+    assert "error: database error: OperationalError" in err and "dbpass" not in err
 
 
 @pytest.mark.parametrize(

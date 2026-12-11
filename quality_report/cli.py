@@ -185,7 +185,11 @@ def _store_mutation(summary: dict) -> None:
         with store.connect(url) as conn:
             inserted = store.insert_mutation_run(conn, summary)
     except psycopg.Error as exc:
-        warn(f"{_NOT_STORED} ({_db_error(exc)})")
+        warn(f"{_NOT_STORED}: {_db_error(exc)}")
+        return
+    except (ValueError, OSError) as exc:
+        # Their messages may echo the URL or a summary value: class only.
+        warn(f"{_NOT_STORED}: {type(exc).__name__}")
         return
     print("stored" if inserted else "already stored", file=sys.stderr)
 
