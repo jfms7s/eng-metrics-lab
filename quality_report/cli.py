@@ -81,7 +81,7 @@ def _require_tight(report: dict, baseline: dict) -> int:
         "(copy the lines between the markers)."
     )
     print("----- BEGIN .quality-baseline.json -----")
-    print(json.dumps(ratchet.make_baseline(report, datetime.now(UTC)), indent=2))
+    print(json.dumps(ratchet.tighten(report, baseline, datetime.now(UTC)), indent=2))
     print("----- END .quality-baseline.json -----")
     return 1
 

@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 import pytest
 
 from quality_report.cli import main
-from quality_report.ratchet import can_tighten, check, make_baseline
+from quality_report.ratchet import can_tighten, check, make_baseline, tighten
 
 B = {
     "schema": 1,
@@ -418,3 +418,46 @@ def test_require_tight_without_baseline_passes(tmp_path, capsys):
     rep = _write(tmp_path, "r.json", R())
     args = ["ratchet", "--baseline", str(tmp_path / "x.json"), "--report", rep]
     assert main([*args, "--require-tight"]) == 0
+
+
+def test_tighten_never_loosens_within_tolerance_fields():
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    base = {**BN, "coverage_lines_percent": 94.42, "duplication_percent": 0.5}
+    report = R(dup=0.58, dead=10, cognitive=COG(count=3), coverage=COV(94.35))
+    out = tighten(report, base, now)
+    assert out["coverage_lines_percent"] == 94.42  # worse within tolerance: keep old
+    assert out["duplication_percent"] == 0.5
+    assert out["dead_code_total"] == 10  # improved: take new
+    assert out["commit"] == "abc1234" and out["recorded_at"] == "2026-01-01T00:00:00Z"
+
+
+def test_tighten_takes_better_coverage_and_adds_new_fields():
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    report = _with_gap(R(coverage=COV(80.0)), GAP(over=1))
+    out = tighten(report, BN, now)
+    assert out["coverage_lines_percent"] == 80.0
+    assert out["crap_over_threshold"] == 1 and out["crap_threshold"] == 30
+
+
+def test_tighten_threshold_change_takes_report_value():
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    out = tighten(R(thr=7, over7=100, over10=100), B, now)
+    assert out["complexity_threshold"] == 7
+    assert out["functions_over_threshold"] == 100
+
+
+def test_tighten_skips_null_report_fields():
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    out = tighten(R(dead=None), B, now)
+    assert out["dead_code_total"] is None
+
+
+def test_require_tight_json_keeps_old_value_within_tolerance(tmp_path, capsys):
+    base = {**B, "duplication_percent": 0.5}
+    code, out = _run_tight(tmp_path, capsys, R(dup=0.58, dead=10), base)
+    body = out.split("----- BEGIN .quality-baseline.json -----\n")[1].split(
+        "\n----- END"
+    )[0]
+    assert code == 1
+    assert json.loads(body)["duplication_percent"] == 0.5
+    assert json.loads(body)["dead_code_total"] == 10

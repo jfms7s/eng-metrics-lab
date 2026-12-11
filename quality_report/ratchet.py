@@ -185,3 +185,27 @@ def make_baseline(report: dict, now: datetime) -> dict:
         "crap_threshold": CRAP_THRESHOLD if test_gap is None else test_gap["threshold"],
         "crap_over_threshold": _field(test_gap, "functions_over_threshold"),
     }
+
+
+# baseline key -> (threshold key guarding comparability or None, higher_is_worse)
+_TIGHTEN_KEYS = {
+    "duplication_percent": (None, True),
+    "dead_code_total": (None, True),
+    "functions_over_threshold": ("complexity_threshold", True),
+    "cognitive_over_threshold": ("cognitive_threshold", True),
+    "crap_over_threshold": ("crap_threshold", True),
+    "coverage_lines_percent": (None, False),
+}
+
+
+def tighten(report: dict, baseline: dict, now: datetime) -> dict:
+    """`make_baseline`, but no field looser than `baseline`: the better value of the two wins."""
+    new = make_baseline(report, now)
+    for key, (threshold_key, higher_is_worse) in _TIGHTEN_KEYS.items():
+        old, cur = baseline.get(key), new.get(key)
+        if old is None or cur is None:
+            continue
+        if threshold_key and baseline.get(threshold_key) != new.get(threshold_key):
+            continue  # counts at different thresholds are not comparable
+        new[key] = min(old, cur) if higher_is_worse else max(old, cur)
+    return new
