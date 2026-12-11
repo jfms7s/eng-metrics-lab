@@ -22,6 +22,34 @@ def _load_json(path: str) -> dict:
     return json.loads(Path(path).read_text())
 
 
+def _load_baseline_arg(path: str) -> tuple[dict | None, int | None]:
+    """(baseline, None), or (None, exit code) when the file is unreadable or has the wrong schema."""
+    if not Path(path).is_file():
+        return None, None
+    try:
+        baseline = _load_json(path)
+    except (OSError, ValueError) as exc:
+        print(f"error: cannot read baseline {path}: {exc}", file=sys.stderr)
+        return None, 2
+    if baseline.get("schema") != BASELINE_SCHEMA:
+        print(
+            f"error: unsupported baseline schema {baseline.get('schema')!r} "
+            f"(expected {BASELINE_SCHEMA})",
+            file=sys.stderr,
+        )
+        return None, 2
+    return baseline, None
+
+
+def _print_outcome(outcome: dict) -> None:
+    for v in outcome["violations"]:
+        print(
+            f"{v['field']}: {v['current']} is worse than baseline {v['baseline']} "
+            f"(tolerance {v['tolerance']})"
+        )
+    print(f"ratchet: {outcome['result']}")
+
+
 def _cmd_ratchet(args: argparse.Namespace) -> int:
     try:
         report = _load_json(args.report)
@@ -29,30 +57,12 @@ def _cmd_ratchet(args: argparse.Namespace) -> int:
         print(f"error: cannot read report {args.report}: {exc}", file=sys.stderr)
         return 2
 
-    baseline = None
-    if Path(args.baseline).is_file():
-        try:
-            baseline = _load_json(args.baseline)
-        except (OSError, ValueError) as exc:
-            print(
-                f"error: cannot read baseline {args.baseline}: {exc}", file=sys.stderr
-            )
-            return 2
-        if baseline.get("schema") != BASELINE_SCHEMA:
-            print(
-                f"error: unsupported baseline schema {baseline.get('schema')!r} "
-                f"(expected {BASELINE_SCHEMA})",
-                file=sys.stderr,
-            )
-            return 2
+    baseline, error = _load_baseline_arg(args.baseline)
+    if error is not None:
+        return error
 
     outcome = ratchet.check(report, baseline)
-    for v in outcome["violations"]:
-        print(
-            f"{v['field']}: {v['current']} is worse than baseline {v['baseline']} "
-            f"(tolerance {v['tolerance']})"
-        )
-    print(f"ratchet: {outcome['result']}")
+    _print_outcome(outcome)
     if (
         outcome["result"] == "pass"
         and report.get("branch") == "main"
