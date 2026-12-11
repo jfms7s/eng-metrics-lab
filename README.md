@@ -50,7 +50,7 @@ Rows go to the `hotspots` table under the week's Monday (UTC), replacing that re
 quality-report mutation [--tool auto|stryker|mutmut|cargo-mutants|gremlins] [--store] PATH...
 ```
 
-Each `PATH` is a file or a directory. A file is read whatever its name. A directory is searched for the tools' result files by name: `mutation.json` (Stryker), `mutmut-cicd-stats.json` (mutmut), `outcomes.json` (cargo-mutants, `mutants.out/outcomes.json`) and `gremlins.json` (Gremlins). Directories called `mutants.out.old` (cargo-mutants' previous run), `node_modules` and `.git` are skipped, and other files are never read, so Stryker's `stryker-incremental.json` and cargo-mutants' `mutants.json` don't count twice. With `--tool auto` (the default) the tool is recognised from each file's shape. Several result files (packages, crates) are summed before the score is taken; result files of more than one tool in one run are an error.
+Each `PATH` is a file or a directory. A file is read whatever its name. A directory is searched for the tools' result files by name: `mutation.json` (Stryker), `mutmut-cicd-stats.json` (mutmut), `outcomes.json` (cargo-mutants, `mutants.out/outcomes.json`) and `gremlins.json` (Gremlins); with `--tool X` only that tool's file name. Directories called `mutants.out.old` (cargo-mutants' previous run), `.stryker-tmp` (Stryker's sandbox copies), `node_modules` and `.git` are skipped, and other files are never read, so Stryker's `stryker-incremental.json` and cargo-mutants' `mutants.json` don't count twice. A `PATH` that doesn't exist warns `<path> not found`, so a package whose report is missing doesn't shrink the score unnoticed. With `--tool auto` (the default) the tool is recognised from each file's shape. Several result files (packages, crates) are summed before the score is taken; result files of more than one tool in one run are an error.
 
 **Score** = (caught + timeout) / (caught + timeout + missed + no_coverage) × 100, rounded half up to one decimal. Each tool's statuses map to the five counts:
 
@@ -62,13 +62,14 @@ Each `PATH` is a file or a directory. A file is read whatever its name. A direct
 | Gremlins | `KILLED` | `TIMED OUT` | `LIVED` | `NOT COVERED` | `NOT VIABLE`, `SKIPPED` |
 
 - cargo-mutants' counts come from `outcomes[].summary`, leaving out the unmutated `Baseline` run.
-- A status outside the table (a new tool version, Stryker's `Pending`) counts as excluded, with one warning per status, so a tool upgrade neither breaks recording nor moves the score silently.
+- mutmut's `total` also counts mutants the stats file doesn't list by status (`not_checked`, `caught_by_type_check`); the difference counts as excluded, so `total` matches mutmut's.
+- A status outside the table (a new tool version, Stryker's `Pending`) counts as excluded, with one warning per status in each file, so a tool upgrade neither breaks recording nor moves the score silently.
 - Gremlins' own *efficacy* is KILLED / (KILLED + LIVED), leaving out both `TIMED OUT` and `NOT COVERED`, so the score here can differ from the efficacy a repo's Gremlins threshold checks.
 - A run that scored nothing (no mutants, Gremlins' `files: null`, every mutant excluded) is unparseable, never a 0 % score.
 
-**Output.** stdout is only the JSON summary: `schema` (1), `repo`, `commit`, `branch`, `ci_system`, `run_ref`, `ran_at` (the time of the CLI run, UTC), `tool`, the five counts, `total` (every mutant the tool reported, excluded ones included; a jump marks a change of scope), `score`, and `parts` (per result file: `path` and the five counts). Repo, commit, branch, CI system and run come from the CI's environment as for `quality-report run` (on Woodpecker `CI_REPO_NAME`, `CI_COMMIT_SHA`, `CI_COMMIT_BRANCH`, `CI_PIPELINE_NUMBER`), each overridable with its `QUALITY_*` variable (`QUALITY_RUN` for the run).
+**Output.** stdout is only the JSON summary: `schema` (1), `repo`, `commit`, `branch`, `ci_system`, `run_ref`, `ran_at` (the time of the CLI run, UTC), `tool`, the five counts, `total` (every mutant the tool reported, excluded ones included; a jump marks a change of scope), `score`, and `parts` (per result file: `path` and the five counts). Repo, commit, branch, CI system and run come from the CI's environment as for `quality-report run` (on Woodpecker `CI_REPO_NAME`, `CI_COMMIT_SHA`, `CI_COMMIT_SOURCE_BRANCH` or else `CI_COMMIT_BRANCH`, `CI_PIPELINE_NUMBER`), each overridable with its `QUALITY_*` variable (`QUALITY_RUN` for the run).
 
-**Exit codes:** 2 when no result file is found, 1 when a result file is unparseable or unreadable, otherwise 0. `stored`, `already stored` and every warning go to stderr.
+**Exit codes:** 2 when no result file is found (argparse also exits 2 on a usage error: an unknown `--tool`, no `PATH`), 1 when a result file is unparseable or unreadable, otherwise 0. `stored`, `already stored` and every warning go to stderr.
 
 **`--store`** inserts the summary into `mutation_runs` with `QUALITY_DB_URL` (the writer role), keyed by `(repo, ci_system, run_ref)`; a second insert of the same run adds nothing. Every store problem is a warning on stderr, `mutation score not stored: <reason>`, and the exit code stays 0: no `QUALITY_DB_URL`, no run reference, or a database error (named by its class and SQLSTATE, never the URL or the server's message). `raw` holds this JSON summary, never the tool's output: a Stryker `mutation.json` embeds the source and every mutant, and none of that is stored, printed or logged.
 
@@ -91,7 +92,7 @@ Each `PATH` is a file or a directory. A file is read whatever its name. A direct
           - { name: woodpecker-quality-secrets, key: QUALITY_DB_URL, target: { env: QUALITY_DB_URL } }
 ```
 
-`status: [success, failure]` records the score even when the run fell under its threshold, and `failure: ignore` means a store or parse problem never turns the pipeline red.
+`status: [success, failure]` records the score even when the run fell under its threshold, and `failure: ignore` means a store or parse problem never turns the pipeline red. Pass the result files themselves (`mutants/mutmut-cicd-stats.json`, `reports/mutation/mutation.json`) rather than a whole working directory: mutmut's `mutants/` holds a mutated copy of the project, tests included, and any file in it named like a result file (a test fixture, say) would be read too. `mutants/` isn't skipped, since mutmut writes `mutmut-cicd-stats.json` there.
 
 **GitHub (`quality-collector collect`).** For each repo in `QUALITY_MUTATION_REPOS` (comma-separated, owner `QUALITY_GITHUB_OWNER`; unset or empty skips this part) the nightly collect lists the `mutation-report` artifacts of the last 14 days (the artifacts' retention; quality reports keep their 3-day lookback) and:
 
@@ -99,9 +100,9 @@ Each `PATH` is a file or a directory. A file is read whatever its name. A direct
 - rejects, with a warning, an artifact from a fork, before looking at its branch, so a fork PR whose branch is called `main` is never stored;
 - ignores, silently, artifacts from any other branch (the pull-request uploads, which recur every night);
 - skips, without downloading, artifact ids already in `mutation_runs` for the repo (`ci_system` `github`);
-- streams the zip to a temporary file, refusing more than 50 MiB, and reads only the result files (named as above, outside `mutants.out.old`, `node_modules` and `.git`) from the zip in memory, each up to 32 MiB uncompressed and at most 64 per artifact. Nothing is extracted.
+- streams the zip to a temporary file, refusing more than 50 MiB, and reads only the result files (named as above, outside `mutants.out.old`, `.stryker-tmp`, `node_modules` and `.git`) from the zip in memory, each up to 32 MiB uncompressed and at most 64 per artifact. Nothing is extracted. The tool is the one the member's file name belongs to, not recognised from its shape.
 
-`run_ref` is the artifact id and `ran_at` the artifact's creation time. A download or parse failure fails that artifact only; the run prints `<repo> mutation inserted=… skipped=… ignored=… rejected=… failed=…` per repo and exits 1 if any artifact failed, a repo's stored ids couldn't be read, or GitHub refused a repo. Fork rejections never fail the run.
+`run_ref` is the artifact id and `ran_at` the artifact's creation time. A failure fails that artifact only, with a warning, and the run prints `<repo> mutation inserted=… skipped=… ignored=… rejected=… failed=…` per repo. A content failure (an unparseable result file, nothing scored, no result file, over a size cap) counts in `failed=` but never makes the run exit 1: the artifact is downloaded and fails the same way every night for 14 days, and an exit 1 each night would keep the CronJob's no-recent-success alert firing. The run exits 1 only for a transport or database failure: a download GitHub didn't serve, a row the database refused, a repo's stored ids that couldn't be read, or GitHub refusing a repo. Fork rejections never fail the run. (Quality-report artifacts are unchanged: any failed one makes the run exit 1.)
 
 ## Tests
 

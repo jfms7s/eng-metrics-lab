@@ -112,6 +112,15 @@ def report_row(report: dict) -> dict[str, object]:
     }
 
 
+def db_error(exc: psycopg.Error) -> str:
+    """A database error for a message: class and SQLSTATE only.
+
+    libpq echoes fragments of a malformed connection string (password included), so the
+    error's own message is never printed.
+    """
+    return type(exc).__name__ + (f" (sqlstate {exc.sqlstate})" if exc.sqlstate else "")
+
+
 def connect(url: str) -> psycopg.Connection:
     return psycopg.connect(url, connect_timeout=CONNECT_TIMEOUT)
 

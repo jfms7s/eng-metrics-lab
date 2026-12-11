@@ -27,8 +27,9 @@ RESULT_FILES = {
     "outcomes.json": "cargo-mutants",
     "gremlins.json": "gremlins",
 }
-# ... and never read under these: cargo-mutants' previous run, dependencies, git.
-SKIPPED_DIRS = frozenset({"mutants.out.old", "node_modules", ".git"})
+# ... and never read under these: cargo-mutants' previous run, Stryker's sandbox copies,
+# dependencies, git.
+SKIPPED_DIRS = frozenset({"mutants.out.old", ".stryker-tmp", "node_modules", ".git"})
 SUMMARY_SCHEMA = 1
 
 
@@ -169,8 +170,17 @@ def _is_count(value: object) -> bool:
     return _is_int(value) and value >= 0
 
 
+def _mutmut_unlisted(total: object, listed: int) -> int:
+    """Mutants in mutmut's `total` that no status key lists (not_checked, caught_by_type_check)."""
+    return max(0, total - listed) if _is_int(total) else 0
+
+
 def parse_mutmut(data: object) -> Counts:
-    """Counts from mutmut's `mutmut-cicd-stats.json` (every status key is required)."""
+    """Counts from mutmut's `mutmut-cicd-stats.json` (every status key is required).
+
+    Mutants that mutmut's `total` counts beyond the listed statuses are excluded, so the
+    totals agree; a missing or non-integer `total` adds nothing.
+    """
     stats = _object(data, "the mutmut stats")
     missing = [key for key in MUTMUT_STATUS if key not in stats]
     if missing:
@@ -180,7 +190,8 @@ def parse_mutmut(data: object) -> Counts:
         raise MutationParseError(
             "the mutmut stats hold a count that is not a whole number"
         )
-    return _tally(MUTMUT_STATUS, "mutmut", counted)
+    counts = _tally(MUTMUT_STATUS, "mutmut", counted)
+    return counts + Counts(excluded=_mutmut_unlisted(stats.get("total"), counts.total))
 
 
 def _cargo_summaries(outcomes: list) -> Iterator[str]:
@@ -297,20 +308,33 @@ def result_file_tool(path: PurePath) -> str | None:
     return RESULT_FILES.get(path.name)
 
 
-def _walk(directory: Path) -> Iterator[Path]:
+def _result_names(tool: str) -> frozenset[str]:
+    """The result-file names a directory is searched for: every tool's, or only `tool`'s."""
+    return frozenset(
+        name for name, owner in RESULT_FILES.items() if tool in ("auto", owner)
+    )
+
+
+def _walk(directory: Path, names: frozenset[str]) -> Iterator[Path]:
     for root, dirs, files in os.walk(directory):
         dirs[:] = [d for d in dirs if d not in SKIPPED_DIRS]
-        yield from (Path(root, name) for name in files if name in RESULT_FILES)
+        yield from (Path(root, name) for name in files if name in names)
 
 
-def find_result_files(paths: list[Path]) -> list[Path]:
-    """Result files under each directory, plus each existing file whatever its name."""
+def find_result_files(paths: list[Path], tool: str = "auto") -> list[Path]:
+    """Result files of `tool` under each directory, plus each existing file whatever its name.
+
+    A path that is neither a directory nor a file warns, naming the path only.
+    """
+    names = _result_names(tool)
     found: set[Path] = set()
     for path in paths:
         if path.is_dir():
-            found.update(_walk(path))
+            found.update(_walk(path, names))
         elif path.is_file():
             found.add(path)
+        else:
+            warn(f"{path} not found")
     return sorted(found)
 
 

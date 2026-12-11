@@ -127,16 +127,10 @@ def _cmd_store(args: argparse.Namespace) -> int:
         with store.connect(url) as conn:
             inserted = store.insert_report(conn, report)
     except psycopg.Error as exc:
-        print(f"error: database error: {_db_error(exc)}", file=sys.stderr)
+        print(f"error: database error: {store.db_error(exc)}", file=sys.stderr)
         return 1
     print("stored" if inserted else "already stored")
     return 0
-
-
-def _db_error(exc: psycopg.Error) -> str:
-    # libpq echoes fragments of a malformed connection string (password included),
-    # so never print its message: only the exception class and SQLSTATE.
-    return type(exc).__name__ + (f" (sqlstate {exc.sqlstate})" if exc.sqlstate else "")
 
 
 def _relative_to_cwd(path: Path) -> Path:
@@ -185,7 +179,7 @@ def _store_mutation(summary: dict) -> None:
         with store.connect(url) as conn:
             inserted = store.insert_mutation_run(conn, summary)
     except psycopg.Error as exc:
-        warn(f"{_NOT_STORED}: {_db_error(exc)}")
+        warn(f"{_NOT_STORED}: {store.db_error(exc)}")
         return
     except (ValueError, OSError) as exc:
         # Their messages may echo the URL or a summary value: class only.
@@ -196,7 +190,7 @@ def _store_mutation(summary: dict) -> None:
 
 def _cmd_mutation(args: argparse.Namespace) -> int:
     """Print the JSON summary; exit 2 for no result file, 1 for an unparseable one."""
-    files = mutation.find_result_files([Path(p) for p in args.paths])
+    files = mutation.find_result_files([Path(p) for p in args.paths], args.tool)
     if not files:
         print(
             f"error: no mutation result file found in {', '.join(args.paths)}",

@@ -39,6 +39,7 @@ from collector.migrate import migrate
 from quality_report.mutation import MutationParseError, build_summary
 from quality_report.store import (
     connect,
+    db_error,
     insert_mutation_run,
     insert_report,
     stored_mutation_refs,
@@ -48,6 +49,9 @@ from quality_report.tools import run_subcommand, warn
 DEFAULT_LOOKBACK_DAYS = 3
 MUTATION_LOOKBACK_DAYS = 14
 CI_SYSTEM = "github"
+# _guarded's outcome for a GitHub transport or database failure: counted as `failed` and,
+# separately, as `errors` (the only failures that fail the mutation pass).
+_ERRORED = "errored"
 
 
 @dataclass
@@ -56,6 +60,11 @@ class CollectStats:
     skipped: int = 0
     rejected: int = 0
     failed: int = 0
+    errors: int = 0  # of `failed`: transport or database failures
+
+    def fails_run(self) -> bool:
+        """Any failed quality-report artifact makes the run exit 1."""
+        return self.failed > 0
 
 
 @dataclass
@@ -65,6 +74,24 @@ class MutationStats:
     ignored: int = 0
     rejected: int = 0
     failed: int = 0
+    errors: int = 0  # of `failed`: transport or database failures
+
+    def fails_run(self) -> bool:
+        """Only a transport or database failure makes the run exit 1.
+
+        A content failure (unparseable, nothing scored, no result file, over the cap) recurs
+        every night for the artifact's 14 days; failing the run on it would keep the
+        CronJob's no-recent-success alert firing for two weeks. It still counts and warns.
+        """
+        return self.errors > 0
+
+
+def _count(stats: CollectStats | MutationStats, outcome: str) -> None:
+    """Add one to the stats field `outcome` names; an error is also a failure."""
+    if outcome == _ERRORED:
+        stats.errors += 1
+        outcome = "failed"
+    setattr(stats, outcome, getattr(stats, outcome) + 1)
 
 
 class _Rejected(Exception):
@@ -104,7 +131,7 @@ def _rejected(repo: str, artifact: Artifact, reason: _Rejected) -> str:
 
 
 def _guarded(conn, repo: str, artifact: Artifact, store: Callable[[], bool]) -> str:
-    """Run `store` for one artifact; return the stats field to count (a failure never escapes)."""
+    """Run `store` for one artifact; return the outcome to _count (a failure never escapes)."""
     try:
         stored = store()
     except _Rejected as exc:
@@ -114,15 +141,15 @@ def _guarded(conn, repo: str, artifact: Artifact, store: Callable[[], bool]) -> 
     except psycopg.Error as exc:
         # A report the database rejects (bad value, constraint) must not poison the run.
         conn.rollback()
-        warn(f"{repo}: artifact {artifact.id} failed ({_db_error(exc)})")
-        return "failed"
+        warn(f"{repo}: artifact {artifact.id} failed ({db_error(exc)})")
+        return _ERRORED
     except (BadReportError, MutationParseError) as exc:
         # The collector and the parser write these messages and never put content in them.
         warn(f"{repo}: artifact {artifact.id} failed ({type(exc).__name__}: {exc})")
         return "failed"
     except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
         warn(f"{repo}: artifact {artifact.id} failed ({_request_failure(exc)})")
-        return "failed"
+        return _ERRORED if isinstance(exc, requests.RequestException) else "failed"
     except Exception as exc:  # noqa: BLE001 - deliberate per-artifact backstop
         # Anything unforeseen fails this artifact only, never the remaining repos.
         warn(f"{repo}: artifact {artifact.id} failed ({type(exc).__name__})")
@@ -131,7 +158,7 @@ def _guarded(conn, repo: str, artifact: Artifact, store: Callable[[], bool]) -> 
 
 
 def _collect_artifact(conn, session, owner: str, repo: str, artifact: Artifact) -> str:
-    """Process one quality-report artifact; return the CollectStats field to count."""
+    """Process one quality-report artifact; return the outcome to _count."""
     store = partial(_store_artifact, conn, session, owner, repo, artifact)
     return _guarded(conn, repo, artifact, store)
 
@@ -141,8 +168,7 @@ def _collect_repo(
 ) -> CollectStats:
     stats = CollectStats()
     for artifact in list_report_artifacts(session, owner, repo, since):
-        outcome = _collect_artifact(conn, session, owner, repo, artifact)
-        setattr(stats, outcome, getattr(stats, outcome) + 1)
+        _count(stats, _collect_artifact(conn, session, owner, repo, artifact))
     return stats
 
 
@@ -205,13 +231,16 @@ def _known_refs(conn, repo: str) -> set[str] | None:
     before the migration) fails this repo only.
     """
     try:
-        return stored_mutation_refs(conn, repo, CI_SYSTEM)
+        refs = stored_mutation_refs(conn, repo, CI_SYSTEM)
+        # End the SELECT's transaction: the downloads that follow can take minutes.
+        conn.commit()
     except psycopg.OperationalError:
         raise
     except psycopg.Error as exc:
         conn.rollback()
-        warn(f"{repo}: stored mutation runs not readable ({_db_error(exc)})")
+        warn(f"{repo}: stored mutation runs not readable ({db_error(exc)})")
         return None
+    return refs
 
 
 def collect_mutations(
@@ -222,7 +251,7 @@ def collect_mutations(
     known = _known_refs(conn, repo)
     stats = MutationStats()
     if known is None:
-        stats.failed = 1
+        _count(stats, _ERRORED)
     else:
         for artifact in list_report_artifacts(
             session, owner, repo, since, name=MUTATION_ARTIFACT
@@ -233,7 +262,7 @@ def collect_mutations(
                 artifact,
                 partial(_store_mutation, conn, session, owner, repo, artifact),
             )
-            setattr(stats, outcome, getattr(stats, outcome) + 1)
+            _count(stats, outcome)
     print(
         f"{repo} mutation inserted={stats.inserted} skipped={stats.skipped} "
         f"ignored={stats.ignored} rejected={stats.rejected} failed={stats.failed}"
@@ -244,7 +273,7 @@ def collect_mutations(
 def _collect_each(
     repos: Iterable[str], collect_one: Callable[[str], CollectStats | MutationStats]
 ) -> int:
-    """Collect each repo in turn; 1 if any failed or GitHub refused one, else 0."""
+    """Collect each repo in turn; 1 if any repo's stats fail the run or GitHub refused one."""
     exit_code = 0
     for repo in repos:
         try:
@@ -253,18 +282,13 @@ def _collect_each(
             print(f"error: {exc}", file=sys.stderr)
             exit_code = 1
             continue
-        if stats.failed:
+        if stats.fails_run():
             exit_code = 1
     return exit_code
 
 
 def _missing(names: list[str]) -> str | None:
     return next((n for n in names if not os.environ.get(n)), None)
-
-
-def _db_error(exc: psycopg.Error) -> str:
-    # libpq echoes fragments of the connection string (password included): class + SQLSTATE only.
-    return type(exc).__name__ + (f" (sqlstate {exc.sqlstate})" if exc.sqlstate else "")
 
 
 def _cmd_collect(_args: argparse.Namespace) -> int:
@@ -307,7 +331,7 @@ def _cmd_collect(_args: argparse.Namespace) -> int:
                 ),
             )
     except psycopg.Error as exc:
-        print(f"error: database error: {_db_error(exc)}", file=sys.stderr)
+        print(f"error: database error: {db_error(exc)}", file=sys.stderr)
         return 1
     return max(quality, mutation)
 
@@ -367,12 +391,12 @@ def _cmd_hotspots(_args: argparse.Namespace) -> int:
                     except psycopg.OperationalError:
                         raise
                     except psycopg.Error as exc:
-                        print(f"error: {repo}: {_db_error(exc)}", file=sys.stderr)
+                        print(f"error: {repo}: {db_error(exc)}", file=sys.stderr)
                         exit_code = 1
                         continue
                 print(_hotspots_line(repo, week, result))
     except psycopg.Error as exc:
-        print(f"error: database error: {_db_error(exc)}", file=sys.stderr)
+        print(f"error: database error: {db_error(exc)}", file=sys.stderr)
         return 1
     return exit_code
 
@@ -397,7 +421,7 @@ def _cmd_migrate(_args: argparse.Namespace) -> int:
     try:
         migrate(os.environ["QUALITY_ADMIN_URL"], passwords)
     except psycopg.Error as exc:
-        print(f"error: database error: {_db_error(exc)}", file=sys.stderr)
+        print(f"error: database error: {db_error(exc)}", file=sys.stderr)
         return 1
     print("migrated")
     return 0

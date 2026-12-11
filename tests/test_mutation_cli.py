@@ -41,7 +41,8 @@ def cargo_dir(tmp_path):
     return tmp_path
 
 
-def test_prints_summary_for_a_directory(cargo_dir, woodpecker_env, capsys):
+@pytest.mark.usefixtures("woodpecker_env")
+def test_prints_summary_for_a_directory(cargo_dir, capsys):
     assert cli.main(["mutation", str(cargo_dir)]) == 0
     out, err = capsys.readouterr()
     s = json.loads(out)
@@ -57,8 +58,9 @@ def test_prints_summary_for_a_directory(cargo_dir, woodpecker_env, capsys):
     assert "stored" not in err
 
 
+@pytest.mark.usefixtures("woodpecker_env")
 def test_parts_paths_are_relative_to_the_working_directory(
-    cargo_dir, woodpecker_env, monkeypatch, capsys
+    cargo_dir, monkeypatch, capsys
 ):
     monkeypatch.chdir(cargo_dir)
     assert cli.main(["mutation", str(cargo_dir)]) == 0
@@ -69,8 +71,9 @@ def test_parts_paths_are_relative_to_the_working_directory(
     ]
 
 
+@pytest.mark.usefixtures("woodpecker_env")
 def test_paths_outside_the_working_directory_stay_as_given(
-    cargo_dir, woodpecker_env, monkeypatch, capsys
+    cargo_dir, monkeypatch, capsys
 ):
     elsewhere = cargo_dir / "elsewhere"
     elsewhere.mkdir()
@@ -80,7 +83,8 @@ def test_paths_outside_the_working_directory_stay_as_given(
     assert paths == [str(Path("../server/mutants.out/outcomes.json"))]
 
 
-def test_explicit_files_with_other_names(tmp_path, woodpecker_env, capsys):
+@pytest.mark.usefixtures("woodpecker_env")
+def test_explicit_files_with_other_names(tmp_path, capsys):
     stats = FIX / "mutmut" / "mutmut-cicd-stats.json"
     files = []
     for package in ("service", "worker"):
@@ -95,26 +99,49 @@ def test_explicit_files_with_other_names(tmp_path, woodpecker_env, capsys):
     assert s["score"] == 84.6
 
 
-def test_tool_option_is_passed_to_the_parser(tmp_path, woodpecker_env, capsys):
+@pytest.mark.usefixtures("woodpecker_env")
+def test_tool_option_is_passed_to_the_parser(tmp_path, capsys):
     shutil.copy(FIX / "mutmut" / "mutmut-cicd-stats.json", tmp_path / "a.json")
     assert cli.main(["mutation", "--tool", "mutmut", str(tmp_path / "a.json")]) == 0
     assert json.loads(capsys.readouterr().out)["tool"] == "mutmut"
 
 
-def test_no_result_file_exits_2(tmp_path, woodpecker_env, capsys):
+@pytest.mark.usefixtures("woodpecker_env")
+def test_no_result_file_exits_2(tmp_path, capsys):
     (tmp_path / "mutants.json").write_text("{}")  # cargo's other file: not a result
     assert cli.main(["mutation", str(tmp_path)]) == 2
     out, err = capsys.readouterr()
     assert out == "" and "no mutation result file" in err
 
 
-def test_missing_path_exits_2(tmp_path, woodpecker_env, capsys):
+@pytest.mark.usefixtures("woodpecker_env")
+def test_missing_path_exits_2(tmp_path, capsys):
     # An unmatched shell glob arrives as a literal path.
     assert cli.main(["mutation", str(tmp_path / "*" / "mutation.json")]) == 2
     assert capsys.readouterr().out == ""
 
 
-def test_unparseable_exits_1(tmp_path, woodpecker_env, capsys):
+@pytest.mark.usefixtures("woodpecker_env")
+def test_missing_path_beside_a_found_one_warns(cargo_dir, capsys):
+    missing = cargo_dir / "web" / "mutants.out" / "outcomes.json"
+    assert cli.main(["mutation", str(cargo_dir), str(missing)]) == 0
+    out, err = capsys.readouterr()
+    assert json.loads(out)["score"] == 96.7
+    assert err == f"quality-report: warning: {missing} not found\n"
+
+
+@pytest.mark.usefixtures("woodpecker_env")
+def test_tool_option_narrows_the_directory_search(tmp_path, capsys):
+    shutil.copy(FIX / "stryker" / "mutation.json", tmp_path)
+    shutil.copytree(CARGO / "server", tmp_path, dirs_exist_ok=True)
+    assert (tmp_path / "mutants.out" / "outcomes.json").is_file()
+    assert cli.main(["mutation", "--tool", "stryker", str(tmp_path)]) == 0
+    s = json.loads(capsys.readouterr().out)
+    assert s["tool"] == "stryker" and len(s["parts"]) == 1
+
+
+@pytest.mark.usefixtures("woodpecker_env")
+def test_unparseable_exits_1(tmp_path, capsys):
     (tmp_path / "mutation.json").write_text("{not json")
     assert cli.main(["mutation", str(tmp_path)]) == 1
     out, err = capsys.readouterr()
@@ -126,9 +153,8 @@ def test_unparseable_exits_1(tmp_path, woodpecker_env, capsys):
     assert out == "" and "mutmut" in err
 
 
-def test_unreadable_file_exits_1_naming_only_the_path(
-    tmp_path, woodpecker_env, monkeypatch, capsys
-):
+@pytest.mark.usefixtures("woodpecker_env")
+def test_unreadable_file_exits_1_naming_only_the_path(tmp_path, monkeypatch, capsys):
     (tmp_path / "gremlins.json").write_text('{"secret": "content"}')
 
     def refuse(path, tool="auto"):
@@ -141,21 +167,24 @@ def test_unreadable_file_exits_1_naming_only_the_path(
     assert "secret" not in err
 
 
-def test_several_tools_exit_1(tmp_path, woodpecker_env, capsys):
+@pytest.mark.usefixtures("woodpecker_env")
+def test_several_tools_exit_1(tmp_path, capsys):
     shutil.copy(FIX / "mutmut" / "mutmut-cicd-stats.json", tmp_path)
     shutil.copy(FIX / "gremlins" / "gremlins.json", tmp_path)
     assert cli.main(["mutation", str(tmp_path)]) == 1
     assert "several tools" in capsys.readouterr().err
 
 
-def test_no_scored_mutants_exits_1(tmp_path, woodpecker_env, capsys):
+@pytest.mark.usefixtures("woodpecker_env")
+def test_no_scored_mutants_exits_1(tmp_path, capsys):
     (tmp_path / "gremlins.json").write_text('{"test_efficacy": 0, "files": null}')
     assert cli.main(["mutation", str(tmp_path)]) == 1
     out, err = capsys.readouterr()
     assert out == "" and "no mutant was scored" in err
 
 
-def test_store_without_db_url_warns_and_exits_0(cargo_dir, woodpecker_env, capsys):
+@pytest.mark.usefixtures("woodpecker_env")
+def test_store_without_db_url_warns_and_exits_0(cargo_dir, capsys):
     assert cli.main(["mutation", "--store", str(cargo_dir)]) == 0
     out, err = capsys.readouterr()
     assert json.loads(out)["score"] == 96.7
@@ -181,17 +210,15 @@ def test_store_without_run_ref_warns_and_exits_0(cargo_dir, monkeypatch, capsys)
     ) in err
 
 
-def test_quality_run_overrides_the_run_reference(
-    cargo_dir, woodpecker_env, monkeypatch, capsys
-):
+@pytest.mark.usefixtures("woodpecker_env")
+def test_quality_run_overrides_the_run_reference(cargo_dir, monkeypatch, capsys):
     monkeypatch.setenv("QUALITY_RUN", "manual-1")
     assert cli.main(["mutation", str(cargo_dir)]) == 0
     assert json.loads(capsys.readouterr().out)["run_ref"] == "manual-1"
 
 
-def test_store_failure_is_a_warning_without_secrets(
-    cargo_dir, woodpecker_env, monkeypatch, capsys
-):
+@pytest.mark.usefixtures("woodpecker_env")
+def test_store_failure_is_a_warning_without_secrets(cargo_dir, monkeypatch, capsys):
     monkeypatch.setenv(
         "QUALITY_DB_URL", "postgresql://quality_writer:hunter2@127.0.0.1:1/quality"
     )
@@ -205,8 +232,9 @@ def test_store_failure_is_a_warning_without_secrets(
 @pytest.mark.parametrize(
     "exc", [ValueError("bad dsn hunter2"), OSError("no route hunter2")]
 )
+@pytest.mark.usefixtures("woodpecker_env")
 def test_store_value_and_os_errors_are_warnings_with_class_only(
-    cargo_dir, woodpecker_env, monkeypatch, capsys, exc
+    cargo_dir, monkeypatch, capsys, exc
 ):
     monkeypatch.setenv("QUALITY_DB_URL", "postgresql://u:hunter2@db/quality")
 
@@ -221,8 +249,9 @@ def test_store_value_and_os_errors_are_warnings_with_class_only(
     assert "hunter2" not in out + err
 
 
+@pytest.mark.usefixtures("woodpecker_env")
 def test_store_database_error_warning_names_class_and_sqlstate(
-    cargo_dir, woodpecker_env, monkeypatch, capsys
+    cargo_dir, monkeypatch, capsys
 ):
     class Rejected(psycopg.DataError):
         sqlstate = "22003"
@@ -240,8 +269,9 @@ def test_store_database_error_warning_names_class_and_sqlstate(
     assert "hunter2" not in err
 
 
+@pytest.mark.usefixtures("woodpecker_env")
 def test_store_malformed_url_is_a_warning_without_secrets(
-    cargo_dir, woodpecker_env, monkeypatch, capsys
+    cargo_dir, monkeypatch, capsys
 ):
     monkeypatch.setenv("QUALITY_DB_URL", "postgresql://u:pa%zzsecret@host/db")
     assert cli.main(["mutation", "--store", str(cargo_dir)]) == 0
@@ -262,7 +292,8 @@ def _fake_store(monkeypatch, inserted: bool) -> list:
     return calls
 
 
-def test_store_inserts_the_summary(cargo_dir, woodpecker_env, monkeypatch, capsys):
+@pytest.mark.usefixtures("woodpecker_env")
+def test_store_inserts_the_summary(cargo_dir, monkeypatch, capsys):
     calls = _fake_store(monkeypatch, inserted=True)
     assert cli.main(["mutation", "--store", str(cargo_dir)]) == 0
     out, err = capsys.readouterr()

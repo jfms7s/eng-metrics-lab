@@ -8,6 +8,7 @@ from pathlib import Path
 
 import psycopg
 import pytest
+import requests
 import responses
 
 import collector.main as cmain
@@ -118,7 +119,7 @@ def counts(s):
 @responses.activate
 def test_stores_a_default_branch_artifact(summaries, capsys):
     add_repo(REPO, [artifact(11, sha="abc123")], {11: cargo_zip()})
-    s = collect_mutations(None, session(), OWNER, REPO, since())
+    s = collect_mutations(FakeConn(), session(), OWNER, REPO, since())
     assert counts(s) == (1, 0, 0, 0, 0)
     (summary,) = summaries
     assert summary["repo"] == REPO
@@ -143,7 +144,7 @@ def test_stores_a_default_branch_artifact(summaries, capsys):
 @responses.activate
 def test_other_branch_artifacts_are_ignored_without_download(summaries, capsys):
     add_repo(REPO, [artifact(11, branch="feat/x")], {11: cargo_zip()})
-    s = collect_mutations(None, session(), OWNER, REPO, since())
+    s = collect_mutations(FakeConn(), session(), OWNER, REPO, since())
     assert counts(s) == (0, 0, 1, 0, 0)
     assert zip_calls() == []
     assert len(responses.calls) == 2  # default branch and listing only
@@ -158,7 +159,7 @@ def test_default_branch_is_read_from_the_repository(summaries):
         {12: cargo_zip()},
         branch="trunk",
     )
-    s = collect_mutations(None, session(), OWNER, REPO, since())
+    s = collect_mutations(FakeConn(), session(), OWNER, REPO, since())
     assert counts(s) == (1, 0, 1, 0, 0)
     assert [x["run_ref"] for x in summaries] == ["12"]
 
@@ -166,7 +167,7 @@ def test_default_branch_is_read_from_the_repository(summaries):
 @responses.activate
 def test_fork_artifact_on_a_branch_named_main_is_rejected(summaries, capsys):
     add_repo(REPO, [artifact(11, repo_id=10, head_repo_id=99)], {11: cargo_zip()})
-    s = collect_mutations(None, session(), OWNER, REPO, since())
+    s = collect_mutations(FakeConn(), session(), OWNER, REPO, since())
     assert counts(s) == (0, 0, 0, 1, 0)
     assert zip_calls() == []
     assert summaries == []
@@ -177,7 +178,7 @@ def test_fork_artifact_on_a_branch_named_main_is_rejected(summaries, capsys):
 def test_known_artifact_ids_are_skipped_without_download(summaries):
     summaries.known[REPO] = {"11"}
     add_repo(REPO, [artifact(11), artifact(12)], {11: cargo_zip(), 12: cargo_zip()})
-    s = collect_mutations(None, session(), OWNER, REPO, since())
+    s = collect_mutations(FakeConn(), session(), OWNER, REPO, since())
     assert counts(s) == (1, 1, 0, 0, 0)
     assert zip_calls() == [f"{API}/{REPO}/actions/artifacts/12/zip"]
 
@@ -186,7 +187,7 @@ def test_known_artifact_ids_are_skipped_without_download(summaries):
 def test_insert_conflict_counts_as_skipped(monkeypatch, summaries):
     monkeypatch.setattr(cmain, "insert_mutation_run", lambda conn, summary: False)
     add_repo(REPO, [artifact(11)], {11: cargo_zip()})
-    s = collect_mutations(None, session(), OWNER, REPO, since())
+    s = collect_mutations(FakeConn(), session(), OWNER, REPO, since())
     assert counts(s) == (0, 1, 0, 0, 0)
 
 
@@ -206,7 +207,7 @@ def test_only_result_files_are_read(monkeypatch, summaries):
         }
     )
     add_repo(REPO, [artifact(11)], {11: body})
-    s = collect_mutations(None, session(), OWNER, REPO, since())
+    s = collect_mutations(FakeConn(), session(), OWNER, REPO, since())
     assert counts(s) == (1, 0, 0, 0, 0)
     (summary,) = summaries
     assert [p["path"] for p in summary["parts"]] == ["server/mutants.out/outcomes.json"]
@@ -220,7 +221,7 @@ def test_directory_entries_are_skipped(summaries):
         z.mkdir("outcomes.json")  # a directory whose name looks like a result file
         z.writestr("mutmut-cicd-stats.json", fixture("mutmut/mutmut-cicd-stats.json"))
     add_repo(REPO, [artifact(11)], {11: buf.getvalue()})
-    s = collect_mutations(None, session(), OWNER, REPO, since())
+    s = collect_mutations(FakeConn(), session(), OWNER, REPO, since())
     assert counts(s) == (1, 0, 0, 0, 0)
     assert summaries[0]["score"] == 84.6
 
@@ -233,7 +234,7 @@ def test_download_over_the_cap_fails_that_artifact(monkeypatch, summaries, capsy
     add_repo(
         REPO, [artifact(11), artifact(12)], {11: b"x" * 1_001 + cargo_zip(), 12: small}
     )
-    s = collect_mutations(None, session(), OWNER, REPO, since())
+    s = collect_mutations(FakeConn(), session(), OWNER, REPO, since())
     assert counts(s) == (1, 0, 0, 0, 1)
     assert [x["run_ref"] for x in summaries] == ["12"]
     assert "artifact 11 failed (BadReportError: artifact download exceeds" in (
@@ -279,7 +280,7 @@ def test_declared_length_over_the_cap_is_refused_before_reading():
 def test_result_file_over_the_cap_fails(monkeypatch, summaries, capsys):
     monkeypatch.setattr("collector.github.MAX_RESULT_BYTES", 100)
     add_repo(REPO, [artifact(11)], {11: cargo_zip()})
-    s = collect_mutations(None, session(), OWNER, REPO, since())
+    s = collect_mutations(FakeConn(), session(), OWNER, REPO, since())
     assert counts(s) == (0, 0, 0, 0, 1)
     assert summaries == []
     assert "exceeds the size limit" in capsys.readouterr().err
@@ -289,7 +290,7 @@ def test_result_file_over_the_cap_fails(monkeypatch, summaries, capsys):
 def test_too_many_result_files_fails(monkeypatch, summaries, capsys):
     monkeypatch.setattr("collector.github.MAX_RESULT_FILES", 1)
     add_repo(REPO, [artifact(11)], {11: cargo_zip()})
-    s = collect_mutations(None, session(), OWNER, REPO, since())
+    s = collect_mutations(FakeConn(), session(), OWNER, REPO, since())
     assert counts(s) == (0, 0, 0, 0, 1)
     assert "more than 1 result files" in capsys.readouterr().err
 
@@ -297,7 +298,7 @@ def test_too_many_result_files_fails(monkeypatch, summaries, capsys):
 @responses.activate
 def test_artifact_without_result_files_fails(summaries, capsys):
     add_repo(REPO, [artifact(11)], {11: zip_of({"mutmut-results.txt": b"x"})})
-    s = collect_mutations(None, session(), OWNER, REPO, since())
+    s = collect_mutations(FakeConn(), session(), OWNER, REPO, since())
     assert counts(s) == (0, 0, 0, 0, 1)
     assert "artifact 11 has no mutation result file" in capsys.readouterr().err
 
@@ -321,7 +322,7 @@ def test_unreadable_archives_and_json_fail_with_our_message(
     summaries, capsys, body, message
 ):
     add_repo(REPO, [artifact(11)], {11: body})
-    s = collect_mutations(None, session(), OWNER, REPO, since())
+    s = collect_mutations(FakeConn(), session(), OWNER, REPO, since())
     assert counts(s) == (0, 0, 0, 0, 1)
     assert f"(BadReportError: {message}" in capsys.readouterr().err
 
@@ -332,7 +333,7 @@ def test_unsupported_compression_fails(summaries, capsys):
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_BZIP2) as z:
         z.writestr("mutmut-cicd-stats.json", fixture("mutmut/mutmut-cicd-stats.json"))
     add_repo(REPO, [artifact(11)], {11: buf.getvalue()})
-    s = collect_mutations(None, session(), OWNER, REPO, since())
+    s = collect_mutations(FakeConn(), session(), OWNER, REPO, since())
     assert counts(s) == (0, 0, 0, 0, 1)
     assert "unsupported compression method" in capsys.readouterr().err
 
@@ -343,7 +344,7 @@ def test_nothing_scored_fails_and_stores_no_row(summaries, capsys):
     stats = dict.fromkeys(zeros, 0) | {"skipped": 5}  # every mutant excluded
     body = zip_of({"mutmut-cicd-stats.json": json.dumps(stats).encode()})
     add_repo(REPO, [artifact(11)], {11: body})
-    s = collect_mutations(None, session(), OWNER, REPO, since())
+    s = collect_mutations(FakeConn(), session(), OWNER, REPO, since())
     assert counts(s) == (0, 0, 0, 0, 1)
     assert summaries == []
     assert "(MutationParseError: no mutant was scored" in capsys.readouterr().err
@@ -353,7 +354,7 @@ def test_nothing_scored_fails_and_stores_no_row(summaries, capsys):
 def test_wrong_shape_names_the_member_but_not_its_content(summaries, capsys):
     body = zip_of({"a/mutation.json": b'{"secret_source": "password123"}'})
     add_repo(REPO, [artifact(11)], {11: body})
-    s = collect_mutations(None, session(), OWNER, REPO, since())
+    s = collect_mutations(FakeConn(), session(), OWNER, REPO, since())
     assert counts(s) == (0, 0, 0, 0, 1)
     err = capsys.readouterr().err
     assert "(MutationParseError: 'a/mutation.json':" in err
@@ -371,7 +372,7 @@ def test_wrong_shape_names_the_member_but_not_its_content(summaries, capsys):
 def test_member_names_in_warnings_cannot_forge_log_lines(summaries, capsys, make_zip):
     name = "x\nquality-report: warning: forged" + "y" * 200 + "/outcomes.json"
     add_repo(REPO, [artifact(11)], {11: make_zip(name)})
-    s = collect_mutations(None, session(), OWNER, REPO, since())
+    s = collect_mutations(FakeConn(), session(), OWNER, REPO, since())
     assert counts(s) == (0, 0, 0, 0, 1)
     (warning,) = capsys.readouterr().err.splitlines()
     assert "x\\nquality-report: warning: forged" in warning
@@ -383,7 +384,7 @@ def test_raw_member_name_is_kept_as_the_part_path(summaries):
     name = "odd\tdir/mutmut-cicd-stats.json"
     body = zip_of({name: fixture("mutmut/mutmut-cicd-stats.json")})
     add_repo(REPO, [artifact(11)], {11: body})
-    collect_mutations(None, session(), OWNER, REPO, since())
+    collect_mutations(FakeConn(), session(), OWNER, REPO, since())
     assert [p["path"] for p in summaries[0]["parts"]] == [name]
 
 
@@ -401,7 +402,7 @@ def test_default_branch_and_stored_refs_are_read_once_per_repo(monkeypatch, summ
         [artifact(11), artifact(12), artifact(13), artifact(14, branch="pr")],
         {11: cargo_zip(), 12: cargo_zip()},
     )
-    s = collect_mutations(None, session(), OWNER, REPO, since())
+    s = collect_mutations(FakeConn(), session(), OWNER, REPO, since())
     assert counts(s) == (2, 1, 1, 0, 0)
     assert refs_calls == [REPO]
     lookups = [c for c in responses.calls if c.request.url == f"{API}/{REPO}"]
@@ -447,10 +448,20 @@ ENV = {
 
 
 class FakeConn:
-    rollbacks = 0
+    """Records the transaction calls the collector makes."""
+
+    def __init__(self):
+        self.calls: list[str] = []
+
+    @property
+    def rollbacks(self):
+        return self.calls.count("rollback")
+
+    def commit(self):
+        self.calls.append("commit")
 
     def rollback(self):
-        self.rollbacks += 1
+        self.calls.append("rollback")
 
     def __enter__(self):
         return self
@@ -495,15 +506,130 @@ def test_lookback_is_14_days(main_env):
     assert zip_calls() == [f"{API}/{REPO}/actions/artifacts/11/zip"]
 
 
+def _baseline_only_cargo() -> bytes:
+    outcomes = {
+        "total_mutants": 0,
+        "outcomes": [{"scenario": "Baseline", "summary": "Success"}],
+    }
+    return zip_of({"mutants.out/outcomes.json": json.dumps(outcomes).encode()})
+
+
+# Content failures recur every night for the artifact's 14 days, so they count as failed and
+# warn, but never make the run exit 1 (that would keep CronJobNoRecentSuccess firing).
+@pytest.mark.parametrize(
+    "body",
+    [
+        zip_of({"outcomes.json": b"{}"}),  # wrong shape
+        _baseline_only_cargo(),  # nothing scored
+        zip_of({"gremlins.json": b'{"test_efficacy": 0, "files": null}'}),
+        zip_of({"mutmut-results.txt": b"x"}),  # no result file
+        b"x" * 1_001,  # over the download cap
+    ],
+)
 @pytest.mark.usefixtures("main_env")
 @responses.activate
-def test_unparseable_artifact_fails_and_the_run_continues(capsys):
-    add_repo(REPO, [artifact(11)], {11: zip_of({"outcomes.json": b"{}"})})
+def test_content_failure_counts_and_warns_but_exits_0(monkeypatch, capsys, body):
+    monkeypatch.setattr("collector.github.MAX_MUTATION_DOWNLOAD_BYTES", 1_000)
+    add_repo(REPO, [artifact(11)], {11: body})
     add_repo(OTHER, [artifact(21)], {21: mutmut_zip()})
-    assert main(["collect"]) == 1
-    out = capsys.readouterr().out
+    assert main(["collect"]) == 0
+    captured = capsys.readouterr()
+    out = captured.out
     assert f"{REPO} mutation inserted=0 skipped=0 ignored=0 rejected=0 failed=1" in out
     assert f"{OTHER} mutation inserted=1 skipped=0 ignored=0 rejected=0 failed=0" in out
+    assert f"{REPO}: artifact 11 failed (" in captured.err
+
+
+@pytest.mark.parametrize(
+    "zip_response",
+    [
+        {"status": 500},
+        {"status": 410},
+        {"body": requests.ConnectionError("reset postgresql://u:dbpass@h/q")},
+    ],
+)
+@pytest.mark.usefixtures("main_env")
+@responses.activate
+def test_download_transport_failure_exits_1(capsys, zip_response):
+    responses.add(
+        responses.GET, f"{API}/{REPO}/actions/artifacts/11/zip", **zip_response
+    )
+    add_repo(REPO, [artifact(11)])
+    add_repo(OTHER, [artifact(21)], {21: mutmut_zip()})
+    assert main(["collect"]) == 1
+    captured = capsys.readouterr()
+    out = captured.out
+    assert f"{REPO} mutation inserted=0 skipped=0 ignored=0 rejected=0 failed=1" in out
+    assert f"{OTHER} mutation inserted=1 skipped=0 ignored=0 rejected=0 failed=0" in out
+    assert f"{REPO}: artifact 11 failed (" in captured.err
+    assert "dbpass" not in captured.out + captured.err
+
+
+@responses.activate
+def test_insert_database_error_exits_1(monkeypatch, main_env, capsys):
+    class Rejected(psycopg.DataError):
+        sqlstate = "22003"
+
+    def insert(conn, summary):
+        raise Rejected("value out of range")
+
+    monkeypatch.setattr(cmain, "insert_mutation_run", insert)
+    add_repo(REPO, [artifact(11)], {11: cargo_zip()})
+    add_repo(OTHER, [])
+    assert main(["collect"]) == 1
+    assert (
+        f"{REPO} mutation inserted=0 skipped=0 ignored=0 rejected=0 failed=1"
+        in capsys.readouterr().out
+    )
+
+
+@responses.activate
+def test_quality_report_content_failure_still_exits_1(main_env, capsys):
+    responses.replace(
+        responses.GET,
+        f"{API}/quality-only/actions/artifacts",
+        json={"artifacts": [artifact(31)]},
+    )
+    responses.add(
+        responses.GET,
+        f"{API}/quality-only/actions/artifacts/31/zip",
+        body=zip_of({"other.txt": b"x"}),
+    )
+    add_repo(REPO, [])
+    add_repo(OTHER, [])
+    assert main(["collect"]) == 1
+    assert "quality-only inserted=0 skipped=0 rejected=0 failed=1" in (
+        capsys.readouterr().out
+    )
+
+
+@responses.activate
+def test_stored_refs_transaction_ends_before_any_download(monkeypatch, summaries):
+    conn = FakeConn()
+
+    def refs(c, repo, ci_system):
+        c.calls.append("select")
+        return set()
+
+    download = cmain.download_mutation_parts
+
+    def recorded_download(*args):
+        conn.calls.append("download")
+        return download(*args)
+
+    monkeypatch.setattr(cmain, "stored_mutation_refs", refs)
+    monkeypatch.setattr(cmain, "download_mutation_parts", recorded_download)
+    add_repo(REPO, [artifact(11)], {11: cargo_zip()})
+    s = collect_mutations(conn, session(), OWNER, REPO, since())
+    assert counts(s) == (1, 0, 0, 0, 0)
+    assert conn.calls == ["select", "commit", "download"]
+
+
+@pytest.mark.db
+def test_known_refs_leaves_no_transaction_open(collector_conn):
+    assert cmain._known_refs(collector_conn, "mutation-no-open-transaction") == set()
+    status = collector_conn.info.transaction_status
+    assert status == psycopg.pq.TransactionStatus.IDLE
 
 
 @pytest.mark.parametrize("value", [None, "", " , "])
@@ -597,7 +723,7 @@ def test_unusable_default_branch_lookup_raises_collector_error(kwargs, message):
 
     responses.add(responses.GET, f"{API}/{REPO}", **kwargs)
     with pytest.raises(CollectorError, match=message):
-        collect_mutations(None, session(), OWNER, REPO, since())
+        collect_mutations(FakeConn(), session(), OWNER, REPO, since())
 
 
 @pytest.mark.usefixtures("summaries")
@@ -611,7 +737,7 @@ def test_default_branch_network_error_never_leaks_the_token():
         responses.GET, f"{API}/{REPO}", body=requests.ConnectionError(f"x {TOKEN}")
     )
     with pytest.raises(CollectorError, match="repository lookup failed") as info:
-        collect_mutations(None, session(), OWNER, REPO, since())
+        collect_mutations(FakeConn(), session(), OWNER, REPO, since())
     assert TOKEN not in str(info.value)
 
 

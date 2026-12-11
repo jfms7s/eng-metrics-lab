@@ -84,12 +84,28 @@ def test_mutmut_mapping():
         "survived": 3,
         "no_tests": 4,
         "skipped": 6,
-        "total": 99,
+        "total": 22,
         "check_was_interrupted_by_user": 0,
     }
     assert parse_mutmut(data) == Counts(
         caught=7, timeout=2, missed=3, no_coverage=4, excluded=6
     )
+
+
+def test_mutmut_total_beyond_the_listed_statuses_is_excluded():
+    # mutmut's `total` also counts not_checked and caught_by_type_check mutants, which the
+    # stats file doesn't list: they are excluded, so our total matches mutmut's.
+    c = parse_mutmut(_mutmut(killed=5, survived=3, skipped=1, total=12))
+    assert c == Counts(caught=5, missed=3, excluded=4)
+    assert c.total == 12
+
+
+@pytest.mark.parametrize("total", [None, "12", 12.0, True, 3])
+def test_mutmut_total_missing_odd_or_short_changes_nothing(total):
+    data = _mutmut(killed=5, survived=3, skipped=1)
+    if total is not None:
+        data["total"] = total
+    assert parse_mutmut(data) == Counts(caught=5, missed=3, excluded=1)
 
 
 def test_mutmut_unknown_count_is_excluded_with_a_warning(capsys):
@@ -433,6 +449,40 @@ def test_find_result_files_de_duplicates(tmp_path):
 
 def test_find_result_files_nothing(tmp_path):
     assert find_result_files([tmp_path, tmp_path / "missing"]) == []
+
+
+def test_find_result_files_warns_for_each_missing_path(tmp_path, capsys):
+    _touch(tmp_path / "gremlins.json")
+    missing = [tmp_path / "api" / "gremlins.json", tmp_path / "web"]
+    assert find_result_files([tmp_path, *missing]) == [tmp_path / "gremlins.json"]
+    assert capsys.readouterr().err.splitlines() == [
+        f"quality-report: warning: {path} not found" for path in missing
+    ]
+
+
+def test_find_result_files_skips_stryker_sandbox(tmp_path):
+    _touch(tmp_path / "reports/mutation/mutation.json")
+    _touch(tmp_path / ".stryker-tmp/sandbox-1/reports/mutation/mutation.json")
+    assert find_result_files([tmp_path]) == [
+        tmp_path / "reports/mutation/mutation.json"
+    ]
+    assert result_file_tool(PurePosixPath(".stryker-tmp/s/mutation.json")) is None
+
+
+def test_find_result_files_with_a_tool_searches_only_its_file_names(tmp_path):
+    for rel in ("mutation.json", "mutants.out/outcomes.json", "named.json"):
+        _touch(tmp_path / rel)
+    paths = [tmp_path, tmp_path / "named.json"]
+    assert find_result_files(paths, "stryker") == [
+        tmp_path / "mutation.json",
+        tmp_path / "named.json",  # named explicitly: kept whatever its name
+    ]
+    assert find_result_files(paths, "cargo-mutants") == [
+        tmp_path / "mutants.out/outcomes.json",
+        tmp_path / "named.json",
+    ]
+    assert find_result_files(paths, "gremlins") == [tmp_path / "named.json"]
+    assert len(find_result_files(paths, "auto")) == 3
 
 
 def test_load_part(tmp_path):
