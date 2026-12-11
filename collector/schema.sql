@@ -29,3 +29,14 @@ create table if not exists hotspots (
   score numeric not null, rank int not null,
   primary key (repo, week, file)
 );
+
+create table if not exists mutation_runs (
+  repo text not null, ci_system text not null, run_ref text not null,
+  commit text not null, branch text not null, ran_at timestamptz not null,
+  tool text not null,
+  caught int not null, timeout int not null, missed int not null,
+  no_coverage int not null, excluded int not null, total int not null,
+  score numeric not null,
+  parts jsonb not null, raw jsonb not null,
+  primary key (repo, ci_system, run_ref)
+);
