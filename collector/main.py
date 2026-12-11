@@ -1,4 +1,4 @@
-"""quality-collector: load quality-report artifacts from GitHub into Postgres, and weekly hotspots."""
+"""quality-collector: load quality- and mutation-report artifacts from GitHub into Postgres, and weekly hotspots."""
 
 from __future__ import annotations
 
@@ -6,17 +6,22 @@ import argparse
 import os
 import sys
 import tempfile
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 
 import psycopg
 import requests
 
 from collector.github import (
+    MUTATION_ARTIFACT,
     Artifact,
     BadReportError,
     CollectorError,
+    default_branch,
+    download_mutation_parts,
     download_report,
     list_report_artifacts,
     new_session,
@@ -31,16 +36,33 @@ from collector.hotspots import (
     week_of,
 )
 from collector.migrate import migrate
-from quality_report.store import connect, insert_report
+from quality_report.mutation import MutationParseError, build_summary
+from quality_report.store import (
+    connect,
+    insert_mutation_run,
+    insert_report,
+    stored_mutation_refs,
+)
 from quality_report.tools import run_subcommand, warn
 
 DEFAULT_LOOKBACK_DAYS = 3
+MUTATION_LOOKBACK_DAYS = 14
+CI_SYSTEM = "github"
 
 
 @dataclass
 class CollectStats:
     inserted: int = 0
     skipped: int = 0
+    rejected: int = 0
+    failed: int = 0
+
+
+@dataclass
+class MutationStats:
+    inserted: int = 0
+    skipped: int = 0
+    ignored: int = 0
     rejected: int = 0
     failed: int = 0
 
@@ -75,14 +97,18 @@ def _request_failure(exc: Exception) -> str:
     return type(exc).__name__ + (f", HTTP {status}" if status else "")
 
 
-def _collect_artifact(conn, session, owner: str, repo: str, artifact: Artifact) -> str:
-    """Process one artifact; return the CollectStats field to count (a failure never escapes)."""
+def _rejected(repo: str, artifact: Artifact, reason: _Rejected) -> str:
+    # Fork artifacts recur every night, so a rejection is reported but never fails the run.
+    warn(f"{repo}: artifact {artifact.id} rejected ({reason})")
+    return "rejected"
+
+
+def _guarded(conn, repo: str, artifact: Artifact, store: Callable[[], bool]) -> str:
+    """Run `store` for one artifact; return the stats field to count (a failure never escapes)."""
     try:
-        stored = _store_artifact(conn, session, owner, repo, artifact)
+        stored = store()
     except _Rejected as exc:
-        # Fork artifacts recur every night, so a rejection is reported but never fails the run.
-        warn(f"{repo}: artifact {artifact.id} rejected ({exc})")
-        return "rejected"
+        return _rejected(repo, artifact, exc)
     except psycopg.OperationalError:
         raise  # connection-level failure: fatal for the run, handled in _cmd_collect
     except psycopg.Error as exc:
@@ -90,9 +116,9 @@ def _collect_artifact(conn, session, owner: str, repo: str, artifact: Artifact) 
         conn.rollback()
         warn(f"{repo}: artifact {artifact.id} failed ({_db_error(exc)})")
         return "failed"
-    except BadReportError as exc:
-        # The collector writes these messages itself and never puts content in them.
-        warn(f"{repo}: artifact {artifact.id} failed (BadReportError: {exc})")
+    except (BadReportError, MutationParseError) as exc:
+        # The collector and the parser write these messages and never put content in them.
+        warn(f"{repo}: artifact {artifact.id} failed ({type(exc).__name__}: {exc})")
         return "failed"
     except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
         warn(f"{repo}: artifact {artifact.id} failed ({_request_failure(exc)})")
@@ -102,6 +128,12 @@ def _collect_artifact(conn, session, owner: str, repo: str, artifact: Artifact) 
         warn(f"{repo}: artifact {artifact.id} failed ({type(exc).__name__})")
         return "failed"
     return "inserted" if stored else "skipped"
+
+
+def _collect_artifact(conn, session, owner: str, repo: str, artifact: Artifact) -> str:
+    """Process one quality-report artifact; return the CollectStats field to count."""
+    store = partial(_store_artifact, conn, session, owner, repo, artifact)
+    return _guarded(conn, repo, artifact, store)
 
 
 def _collect_repo(
@@ -130,6 +162,82 @@ def collect(
         total.rejected += stats.rejected
         total.failed += stats.failed
     return total
+
+
+def _store_mutation(conn, session, owner: str, repo: str, artifact: Artifact) -> bool:
+    """Download, summarise and insert one vetted mutation-report artifact."""
+    parts = download_mutation_parts(session, owner, repo, artifact.id)
+    summary = build_summary(
+        parts,
+        repo=repo,
+        commit=artifact.head_sha,
+        branch=artifact.head_branch,
+        ci_system=CI_SYSTEM,
+        run_ref=str(artifact.id),
+        ran_at=artifact.created_at,
+    )
+    return insert_mutation_run(conn, summary)
+
+
+def _mutation_gate(
+    repo: str, artifact: Artifact, branch: str, known: set[str]
+) -> str | None:
+    """The outcome of an artifact that is not downloaded, or None to download it (M4, M5).
+
+    The fork check comes first, so a fork PR whose branch is called `main` is rejected; any
+    other branch is ignored silently, since PR uploads recur every night.
+    """
+    try:
+        _check_trusted(repo, artifact)
+    except _Rejected as exc:
+        return _rejected(repo, artifact, exc)
+    if artifact.head_branch != branch:
+        return "ignored"
+    if str(artifact.id) in known:
+        return "skipped"
+    return None
+
+
+def collect_mutations(
+    conn, session, owner: str, repo: str, since: datetime
+) -> MutationStats:
+    """Store each recent default-branch mutation score of `repo`; a CollectorError propagates."""
+    branch = default_branch(session, owner, repo)
+    known = stored_mutation_refs(conn, repo, CI_SYSTEM)
+    stats = MutationStats()
+    artifacts = list_report_artifacts(
+        session, owner, repo, since, name=MUTATION_ARTIFACT
+    )
+    for artifact in artifacts:
+        outcome = _mutation_gate(repo, artifact, branch, known) or _guarded(
+            conn,
+            repo,
+            artifact,
+            partial(_store_mutation, conn, session, owner, repo, artifact),
+        )
+        setattr(stats, outcome, getattr(stats, outcome) + 1)
+    print(
+        f"{repo} mutation inserted={stats.inserted} skipped={stats.skipped} "
+        f"ignored={stats.ignored} rejected={stats.rejected} failed={stats.failed}"
+    )
+    return stats
+
+
+def _collect_each(
+    repos: Iterable[str], collect_one: Callable[[str], CollectStats | MutationStats]
+) -> int:
+    """Collect each repo in turn; 1 if any failed or GitHub refused one, else 0."""
+    exit_code = 0
+    for repo in repos:
+        try:
+            stats = collect_one(repo)
+        except CollectorError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            exit_code = 1
+            continue
+        if stats.failed:
+            exit_code = 1
+    return exit_code
 
 
 def _missing(names: list[str]) -> str | None:
@@ -162,30 +270,32 @@ def _cmd_collect(_args: argparse.Namespace) -> int:
     except ValueError:
         print("error: QUALITY_LOOKBACK_DAYS must be an integer", file=sys.stderr)
         return 2
-    since = datetime.now(UTC) - timedelta(days=days)
+    now = datetime.now(UTC)
+    since = now - timedelta(days=days)
+    mutation_since = now - timedelta(days=MUTATION_LOOKBACK_DAYS)
+    mutation_repos = _repo_list("QUALITY_MUTATION_REPOS")  # optional (M1)
     owner = os.environ["QUALITY_GITHUB_OWNER"]
     session = new_session(os.environ["GITHUB_TOKEN"])
 
-    exit_code = 0
     try:
         with connect(os.environ["QUALITY_COLLECTOR_URL"]) as conn:
-            for repo in repos:
-                try:
-                    stats = collect(conn, session, owner, [repo], since)
-                except CollectorError as exc:
-                    print(f"error: {exc}", file=sys.stderr)
-                    exit_code = 1
-                    continue
-                if stats.failed:
-                    exit_code = 1
+            quality = _collect_each(
+                repos, lambda repo: collect(conn, session, owner, [repo], since)
+            )
+            mutation = _collect_each(
+                mutation_repos,
+                lambda repo: collect_mutations(
+                    conn, session, owner, repo, mutation_since
+                ),
+            )
     except psycopg.Error as exc:
         print(f"error: database error: {_db_error(exc)}", file=sys.stderr)
         return 1
-    return exit_code
+    return max(quality, mutation)
 
 
 def _repo_list(variable: str) -> list[str]:
-    return [r.strip() for r in os.environ[variable].split(",") if r.strip()]
+    return [r.strip() for r in os.environ.get(variable, "").split(",") if r.strip()]
 
 
 def _hotspots_line(repo: str, week, result: RepoHotspots) -> str:
@@ -278,9 +388,9 @@ def _cmd_migrate(_args: argparse.Namespace) -> int:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="quality-collector")
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("collect", help="load recent quality-report artifacts").set_defaults(
-        func=_cmd_collect
-    )
+    sub.add_parser(
+        "collect", help="load recent quality- and mutation-report artifacts"
+    ).set_defaults(func=_cmd_collect)
     sub.add_parser(
         "hotspots", help="store this week's churn × complexity per file"
     ).set_defaults(func=_cmd_hotspots)
