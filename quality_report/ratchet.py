@@ -5,6 +5,8 @@ from __future__ import annotations
 import sys
 from datetime import UTC, datetime
 
+from quality_report.testgap import CRAP_THRESHOLD
+
 DUPLICATION_TOLERANCE = 0.1
 COVERAGE_TOLERANCE = 0.1
 _EPSILON = 1e-9
@@ -52,6 +54,21 @@ def _cognitive_current(report: dict, baseline: dict) -> int | None:
     )
 
 
+def _crap_current(report: dict, baseline: dict) -> int | None:
+    block = report.get("test_gap")
+    if block is None:
+        return None
+    threshold = baseline.get("crap_threshold")
+    if threshold is not None and block.get("threshold") != threshold:
+        print(
+            f"ratchet: report CRAP threshold {block.get('threshold')} differs from "
+            f"baseline threshold {threshold}; skipping CRAP",
+            file=sys.stderr,
+        )
+        return None
+    return block.get("functions_over_threshold")
+
+
 def _coverage_current(report: dict) -> float | None:
     coverage = report.get("coverage")
     return None if coverage is None else coverage.get("lines_percent")
@@ -91,6 +108,13 @@ def _rows(
             True,
         ),
         (
+            "test_gap.functions_over_threshold",
+            baseline.get("crap_over_threshold"),
+            _crap_current(report, baseline),
+            0,
+            True,
+        ),
+        (
             "coverage.lines_percent",
             baseline.get("coverage_lines_percent"),
             _coverage_current(report),
@@ -121,12 +145,18 @@ def check(report: dict, baseline: dict | None) -> dict:
     }
 
 
+def improvements(report: dict, baseline: dict) -> list[dict]:
+    """Rows strictly better than the baseline beyond their tolerance."""
+    return [
+        {"field": field, "baseline": base, "current": cur}
+        for field, base, cur, tol, higher_is_worse in _rows(report, baseline)
+        if _worse_by(base, cur, higher_is_worse) < -tol - _EPSILON
+    ]
+
+
 def can_tighten(report: dict, baseline: dict) -> bool:
     """True when some metric present in both is strictly better than the baseline."""
-    return any(
-        _worse_by(base, cur, higher_is_worse) < -tol - _EPSILON
-        for _, base, cur, tol, higher_is_worse in _rows(report, baseline)
-    )
+    return bool(improvements(report, baseline))
 
 
 def _field(section: dict | None, key: str):
@@ -140,6 +170,7 @@ def make_baseline(report: dict, now: datetime) -> dict:
     complexity = report.get("complexity")
     cognitive = report.get("cognitive")
     coverage = report.get("coverage")
+    test_gap = report.get("test_gap")
     return {
         "schema": 1,
         "recorded_at": now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -151,4 +182,6 @@ def make_baseline(report: dict, now: datetime) -> dict:
         "cognitive_threshold": _field(cognitive, "threshold"),
         "cognitive_over_threshold": _field(cognitive, "functions_over_threshold"),
         "coverage_lines_percent": _field(coverage, "lines_percent"),
+        "crap_threshold": CRAP_THRESHOLD if test_gap is None else test_gap["threshold"],
+        "crap_over_threshold": _field(test_gap, "functions_over_threshold"),
     }

@@ -62,7 +62,28 @@ def _cmd_ratchet(args: argparse.Namespace) -> int:
             f"baseline can be tightened: quality-report baseline --from {args.report} "
             "> .quality-baseline.json"
         )
-    return 1 if outcome["result"] == "fail" else 0
+    if outcome["result"] == "fail":
+        return 1
+    if args.require_tight and baseline is not None:
+        return _require_tight(report, baseline)
+    return 0
+
+
+def _require_tight(report: dict, baseline: dict) -> int:
+    improved = ratchet.improvements(report, baseline)
+    if not improved:
+        return 0
+    print("ratchet: the baseline is not tight; these metrics improved:")
+    for i in improved:
+        print(f"  {i['field']}: baseline {i['baseline']}, current {i['current']}")
+    print(
+        "Commit the JSON below as .quality-baseline.json in this same PR "
+        "(copy the lines between the markers)."
+    )
+    print("----- BEGIN .quality-baseline.json -----")
+    print(json.dumps(ratchet.make_baseline(report, datetime.now(UTC)), indent=2))
+    print("----- END .quality-baseline.json -----")
+    return 1
 
 
 def _cmd_baseline(args: argparse.Namespace) -> int:
@@ -136,6 +157,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("ratchet", help="fail if the report is worse than the baseline")
     p.add_argument("--baseline", required=True)
     p.add_argument("--report", required=True)
+    p.add_argument(
+        "--require-tight",
+        action="store_true",
+        help="also fail when a metric improved, printing the tightened baseline",
+    )
     p.set_defaults(func=_cmd_ratchet)
 
     p = sub.add_parser("baseline", help="print a baseline from a report")

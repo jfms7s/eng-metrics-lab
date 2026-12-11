@@ -159,6 +159,8 @@ def test_make_baseline_shape_and_nulls():
         "cognitive_threshold": None,
         "cognitive_over_threshold": None,
         "coverage_lines_percent": None,
+        "crap_threshold": 30,
+        "crap_over_threshold": None,
     }
     b = make_baseline(R(dup=None, dead=None), now)
     assert b["duplication_percent"] is None and b["dead_code_total"] is None
@@ -307,6 +309,8 @@ def test_make_baseline_key_order_and_independent_nulls():
         "cognitive_threshold",
         "cognitive_over_threshold",
         "coverage_lines_percent",
+        "crap_threshold",
+        "crap_over_threshold",
     ]
     report = R(cognitive=COG(count=3), coverage=COV(70.0))
     del report["complexity"]  # a missing section is null, like a None one
@@ -327,3 +331,90 @@ def test_make_baseline_recorded_at_is_utc():
 
     now = datetime(2026, 1, 1, 1, 30, tzinfo=timezone(timedelta(hours=3)))
     assert make_baseline(R(), now)["recorded_at"] == "2025-12-31T22:30:00Z"
+
+
+def GAP(over=2, thr=30):
+    return {"metric": "crap", "threshold": thr, "functions_over_threshold": over}
+
+
+def _with_gap(report, gap):
+    return {**report, "test_gap": gap}
+
+
+BC = {**B, "crap_threshold": 30, "crap_over_threshold": 2}
+
+
+def test_crap_rise_fails():
+    out = check(_with_gap(R(), GAP(over=3)), BC)
+    assert out["result"] == "fail"
+    assert out["violations"] == [
+        {
+            "field": "test_gap.functions_over_threshold",
+            "baseline": 2,
+            "current": 3,
+            "tolerance": 0,
+        }
+    ]
+
+
+def test_crap_same_passes_and_drop_tightens():
+    assert check(_with_gap(R(), GAP(over=2)), BC)["result"] == "pass"
+    assert not can_tighten(_with_gap(R(), GAP(over=2)), BC)
+    assert can_tighten(_with_gap(R(), GAP(over=1)), BC)
+
+
+def test_crap_skipped_when_missing_in_baseline_or_report():
+    assert check(_with_gap(R(), GAP(over=99)), B)["result"] == "pass"
+    assert check(_with_gap(R(), None), BC)["result"] == "pass"
+    assert check(R(), BC)["result"] == "pass"
+    assert not can_tighten(_with_gap(R(), None), BC)
+
+
+def test_crap_threshold_mismatch_is_skipped(capsys):
+    assert check(_with_gap(R(), GAP(over=99, thr=25)), BC)["result"] == "pass"
+    assert "CRAP" in capsys.readouterr().err
+
+
+def test_make_baseline_includes_crap_fields():
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    base = make_baseline(_with_gap(R(), GAP(over=4, thr=25)), now)
+    assert base["crap_threshold"] == 25
+    assert base["crap_over_threshold"] == 4
+
+
+def _run_tight(tmp_path, capsys, report, baseline=B):
+    base = _write(tmp_path, "b.json", baseline)
+    rep = _write(tmp_path, "r.json", report)
+    code = main(["ratchet", "--baseline", base, "--report", rep, "--require-tight"])
+    return code, capsys.readouterr().out
+
+
+def test_require_tight_fails_with_json_when_improved(tmp_path, capsys):
+    code, out = _run_tight(tmp_path, capsys, R(dead=10, branch="feat/x"))
+    assert code == 1
+    assert "dead_code.total: baseline 42, current 10" in out
+    assert ".quality-baseline.json in this same PR" in out
+    body = out.split("----- BEGIN .quality-baseline.json -----\n")[1].split(
+        "\n----- END"
+    )[0]
+    assert json.loads(body)["dead_code_total"] == 10
+
+
+def test_require_tight_passes_when_equal_or_within_tolerance(tmp_path, capsys):
+    code, out = _run_tight(tmp_path, capsys, R())
+    assert code == 0 and "BEGIN" not in out
+    code, out = _run_tight(tmp_path, capsys, R(dup=3.35))
+    assert code == 0 and "BEGIN" not in out
+
+
+def test_require_tight_reports_violations_first(tmp_path, capsys):
+    code, out = _run_tight(tmp_path, capsys, R(dead=50, dup=1.0))
+    assert code == 1
+    assert "dead_code.total: 50 is worse" in out and "ratchet: fail" in out
+    assert "BEGIN" not in out
+
+
+def test_require_tight_without_baseline_passes(tmp_path, capsys):
+    rep = _write(tmp_path, "r.json", R())
+    args = ["ratchet", "--baseline", str(tmp_path / "x.json"), "--report", rep]
+    assert main([*args, "--require-tight"]) == 0

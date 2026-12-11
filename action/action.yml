@@ -7,6 +7,11 @@ inputs:
   artifact-name:
     description: Name of the uploaded report artifact
     default: quality-report
+  require-tight:
+    description: >-
+      Fail when a metric improved but the baseline was not tightened. auto = only on pull_request
+      events, true = always, false = never.
+    default: auto
 runs:
   using: composite
   steps:
@@ -43,11 +48,17 @@ runs:
       env:
         IMAGE: ${{ inputs.image }}
         WORKSPACE: ${{ github.workspace }}
-      run: >-
-        docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp
-        -v "$WORKSPACE:/work" -w /work
-        "$IMAGE" quality-report ratchet
-        --baseline .quality-baseline.json --report .quality/report.json
+        REQUIRE_TIGHT: ${{ inputs.require-tight }}
+        EVENT_NAME: ${{ github.event_name }}
+      run: |
+        args=()
+        if [ "$REQUIRE_TIGHT" = "true" ] || { [ "$REQUIRE_TIGHT" = "auto" ] && [ "$EVENT_NAME" = "pull_request" ]; }; then
+          args+=(--require-tight)
+        fi
+        docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+          -v "$WORKSPACE:/work" -w /work \
+          "$IMAGE" quality-report ratchet \
+          --baseline .quality-baseline.json --report .quality/report.json "${args[@]}"
     - name: Show feedback in the step summary
       if: always()
       shell: bash

@@ -24,6 +24,11 @@ Since 0.4.0:
 
 - **`quality-collector hotspots`** stores each repo's churn × complexity per file for the week (below). The `quality-report` CLI is unchanged.
 
+Since 0.5.0:
+
+- **The ratchet gates CRAP too.** `test_gap.functions_over_threshold` (functions with CRAP over 30) may not rise above the baseline's `crap_over_threshold`. A baseline without the key, or a report with `test_gap: null`, skips the row. The baseline stays `schema: 1`; older tool versions ignore the new keys (`crap_threshold`, `crap_over_threshold`).
+- **`quality-report ratchet --require-tight`** also fails when any metric is strictly better than the baseline (beyond its tolerance: 0.1 for duplication and coverage, 0 for counts). It lists the improved fields and prints the full new baseline JSON between `----- BEGIN .quality-baseline.json -----` and `----- END .quality-baseline.json -----` markers, to be committed as `.quality-baseline.json` in the same PR. Violations (worse) are reported first and fail as before. Without the flag nothing changes. The GitHub action sets it on pull requests by default (`require-tight: auto`).
+
 ## Hotspots (`quality-collector hotspots`)
 
 Run weekly by the homelab collector. For each repo in `QUALITY_HOTSPOT_REPOS` (comma-separated, owner `QUALITY_GITHUB_OWNER`) it makes a blob-less clone of the default branch with `GITHUB_TOKEN` (sent as an HTTP header, never in a URL or argument), then:
