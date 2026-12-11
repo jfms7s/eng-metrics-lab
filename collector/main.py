@@ -49,8 +49,9 @@ from quality_report.tools import run_subcommand, warn
 DEFAULT_LOOKBACK_DAYS = 3
 MUTATION_LOOKBACK_DAYS = 14
 CI_SYSTEM = "github"
-# _guarded's outcome for a GitHub transport or database failure: counted as `failed` and,
-# separately, as `errors` (the only failures that fail the mutation pass).
+# _guarded's outcome for any failure but a known content failure (transport, database, an
+# unforeseen exception): counted as `failed` and, separately, as `errors`, the only failures
+# that fail the mutation pass.
 _ERRORED = "errored"
 
 
@@ -60,7 +61,7 @@ class CollectStats:
     skipped: int = 0
     rejected: int = 0
     failed: int = 0
-    errors: int = 0  # of `failed`: transport or database failures
+    errors: int = 0  # of `failed`: all but known content failures
 
     def fails_run(self) -> bool:
         """Any failed quality-report artifact makes the run exit 1."""
@@ -74,14 +75,16 @@ class MutationStats:
     ignored: int = 0
     rejected: int = 0
     failed: int = 0
-    errors: int = 0  # of `failed`: transport or database failures
+    errors: int = 0  # of `failed`: all but known content failures
 
     def fails_run(self) -> bool:
-        """Only a transport or database failure makes the run exit 1.
+        """Every failure but a known content failure makes the run exit 1.
 
-        A content failure (unparseable, nothing scored, no result file, over the cap) recurs
-        every night for the artifact's 14 days; failing the run on it would keep the
-        CronJob's no-recent-success alert firing for two weeks. It still counts and warns.
+        A content failure (BadReportError or MutationParseError: unparseable, nothing scored,
+        no result file, over a size cap) recurs every night for the artifact's 14 days;
+        failing the run on it would keep the CronJob's no-recent-success alert firing for two
+        weeks. It still counts and warns. Transport and database failures and unforeseen
+        exceptions (bugs) still exit 1.
         """
         return self.errors > 0
 
@@ -146,14 +149,14 @@ def _guarded(conn, repo: str, artifact: Artifact, store: Callable[[], bool]) -> 
     except (BadReportError, MutationParseError) as exc:
         # The collector and the parser write these messages and never put content in them.
         warn(f"{repo}: artifact {artifact.id} failed ({type(exc).__name__}: {exc})")
-        return "failed"
+        return "failed"  # a known content failure: never an exit 1 on the mutation path
     except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
         warn(f"{repo}: artifact {artifact.id} failed ({_request_failure(exc)})")
-        return _ERRORED if isinstance(exc, requests.RequestException) else "failed"
+        return _ERRORED
     except Exception as exc:  # noqa: BLE001 - deliberate per-artifact backstop
         # Anything unforeseen fails this artifact only, never the remaining repos.
         warn(f"{repo}: artifact {artifact.id} failed ({type(exc).__name__})")
-        return "failed"
+        return _ERRORED
     return "inserted" if stored else "skipped"
 
 

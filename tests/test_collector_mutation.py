@@ -583,6 +583,33 @@ def test_insert_database_error_exits_1(monkeypatch, main_env, capsys):
     )
 
 
+# An unforeseen exception is a bug, not a recurring content failure: it fails the run, but
+# the remaining artifacts and repos are still collected.
+@pytest.mark.parametrize(
+    "exc", [RuntimeError("boom"), KeyError("k"), TypeError("t"), ValueError("v")]
+)
+@responses.activate
+def test_unexpected_exception_exits_1_and_the_run_continues(
+    monkeypatch, main_env, capsys, exc
+):
+    def insert(conn, summary):
+        if summary["run_ref"] == "11":
+            raise exc
+        main_env.append(summary)
+        return True
+
+    monkeypatch.setattr(cmain, "insert_mutation_run", insert)
+    add_repo(REPO, [artifact(11), artifact(12)], {11: cargo_zip(), 12: cargo_zip()})
+    add_repo(OTHER, [artifact(21)], {21: mutmut_zip()})
+    assert main(["collect"]) == 1
+    captured = capsys.readouterr()
+    out = captured.out
+    assert f"{REPO} mutation inserted=1 skipped=0 ignored=0 rejected=0 failed=1" in out
+    assert f"{OTHER} mutation inserted=1 skipped=0 ignored=0 rejected=0 failed=0" in out
+    assert [s["run_ref"] for s in main_env] == ["12", "21"]
+    assert f"{REPO}: artifact 11 failed ({type(exc).__name__})" in captured.err
+
+
 @responses.activate
 def test_quality_report_content_failure_still_exits_1(main_env, capsys):
     responses.replace(
