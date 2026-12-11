@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 import pytest
 
 from quality_report.cli import main
-from quality_report.ratchet import can_tighten, check, make_baseline
+from quality_report.ratchet import can_tighten, check, make_baseline, tighten
 
 B = {
     "schema": 1,
@@ -159,6 +159,8 @@ def test_make_baseline_shape_and_nulls():
         "cognitive_threshold": None,
         "cognitive_over_threshold": None,
         "coverage_lines_percent": None,
+        "crap_threshold": 30,
+        "crap_over_threshold": None,
     }
     b = make_baseline(R(dup=None, dead=None), now)
     assert b["duplication_percent"] is None and b["dead_code_total"] is None
@@ -307,6 +309,8 @@ def test_make_baseline_key_order_and_independent_nulls():
         "cognitive_threshold",
         "cognitive_over_threshold",
         "coverage_lines_percent",
+        "crap_threshold",
+        "crap_over_threshold",
     ]
     report = R(cognitive=COG(count=3), coverage=COV(70.0))
     del report["complexity"]  # a missing section is null, like a None one
@@ -327,3 +331,133 @@ def test_make_baseline_recorded_at_is_utc():
 
     now = datetime(2026, 1, 1, 1, 30, tzinfo=timezone(timedelta(hours=3)))
     assert make_baseline(R(), now)["recorded_at"] == "2025-12-31T22:30:00Z"
+
+
+def GAP(over=2, thr=30):
+    return {"metric": "crap", "threshold": thr, "functions_over_threshold": over}
+
+
+def _with_gap(report, gap):
+    return {**report, "test_gap": gap}
+
+
+BC = {**B, "crap_threshold": 30, "crap_over_threshold": 2}
+
+
+def test_crap_rise_fails():
+    out = check(_with_gap(R(), GAP(over=3)), BC)
+    assert out["result"] == "fail"
+    assert out["violations"] == [
+        {
+            "field": "test_gap.functions_over_threshold",
+            "baseline": 2,
+            "current": 3,
+            "tolerance": 0,
+        }
+    ]
+
+
+def test_crap_same_passes_and_drop_tightens():
+    assert check(_with_gap(R(), GAP(over=2)), BC)["result"] == "pass"
+    assert not can_tighten(_with_gap(R(), GAP(over=2)), BC)
+    assert can_tighten(_with_gap(R(), GAP(over=1)), BC)
+
+
+def test_crap_skipped_when_missing_in_baseline_or_report():
+    assert check(_with_gap(R(), GAP(over=99)), B)["result"] == "pass"
+    assert check(_with_gap(R(), None), BC)["result"] == "pass"
+    assert check(R(), BC)["result"] == "pass"
+    assert not can_tighten(_with_gap(R(), None), BC)
+
+
+def test_crap_threshold_mismatch_is_skipped(capsys):
+    assert check(_with_gap(R(), GAP(over=99, thr=25)), BC)["result"] == "pass"
+    assert "CRAP" in capsys.readouterr().err
+
+
+def test_make_baseline_includes_crap_fields():
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    base = make_baseline(_with_gap(R(), GAP(over=4, thr=25)), now)
+    assert base["crap_threshold"] == 25
+    assert base["crap_over_threshold"] == 4
+
+
+def _run_tight(tmp_path, capsys, report, baseline=B):
+    base = _write(tmp_path, "b.json", baseline)
+    rep = _write(tmp_path, "r.json", report)
+    code = main(["ratchet", "--baseline", base, "--report", rep, "--require-tight"])
+    return code, capsys.readouterr().out
+
+
+def test_require_tight_fails_with_json_when_improved(tmp_path, capsys):
+    code, out = _run_tight(tmp_path, capsys, R(dead=10, branch="feat/x"))
+    assert code == 1
+    assert "dead_code.total: baseline 42, current 10" in out
+    assert ".quality-baseline.json in this same PR" in out
+    body = out.split("----- BEGIN .quality-baseline.json -----\n")[1].split(
+        "\n----- END"
+    )[0]
+    assert json.loads(body)["dead_code_total"] == 10
+
+
+def test_require_tight_passes_when_equal_or_within_tolerance(tmp_path, capsys):
+    code, out = _run_tight(tmp_path, capsys, R())
+    assert code == 0 and "BEGIN" not in out
+    code, out = _run_tight(tmp_path, capsys, R(dup=3.35))
+    assert code == 0 and "BEGIN" not in out
+
+
+def test_require_tight_reports_violations_first(tmp_path, capsys):
+    code, out = _run_tight(tmp_path, capsys, R(dead=50, dup=1.0))
+    assert code == 1
+    assert "dead_code.total: 50 is worse" in out and "ratchet: fail" in out
+    assert "BEGIN" not in out
+
+
+def test_require_tight_without_baseline_passes(tmp_path, capsys):
+    rep = _write(tmp_path, "r.json", R())
+    args = ["ratchet", "--baseline", str(tmp_path / "x.json"), "--report", rep]
+    assert main([*args, "--require-tight"]) == 0
+
+
+def test_tighten_never_loosens_within_tolerance_fields():
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    base = {**BN, "coverage_lines_percent": 94.42, "duplication_percent": 0.5}
+    report = R(dup=0.58, dead=10, cognitive=COG(count=3), coverage=COV(94.35))
+    out = tighten(report, base, now)
+    assert out["coverage_lines_percent"] == 94.42  # worse within tolerance: keep old
+    assert out["duplication_percent"] == 0.5
+    assert out["dead_code_total"] == 10  # improved: take new
+    assert out["commit"] == "abc1234" and out["recorded_at"] == "2026-01-01T00:00:00Z"
+
+
+def test_tighten_takes_better_coverage_and_adds_new_fields():
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    report = _with_gap(R(coverage=COV(80.0)), GAP(over=1))
+    out = tighten(report, BN, now)
+    assert out["coverage_lines_percent"] == 80.0
+    assert out["crap_over_threshold"] == 1 and out["crap_threshold"] == 30
+
+
+def test_tighten_threshold_change_takes_report_value():
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    out = tighten(R(thr=7, over7=100, over10=100), B, now)
+    assert out["complexity_threshold"] == 7
+    assert out["functions_over_threshold"] == 100
+
+
+def test_tighten_skips_null_report_fields():
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    out = tighten(R(dead=None), B, now)
+    assert out["dead_code_total"] is None
+
+
+def test_require_tight_json_keeps_old_value_within_tolerance(tmp_path, capsys):
+    base = {**B, "duplication_percent": 0.5}
+    code, out = _run_tight(tmp_path, capsys, R(dup=0.58, dead=10), base)
+    body = out.split("----- BEGIN .quality-baseline.json -----\n")[1].split(
+        "\n----- END"
+    )[0]
+    assert code == 1
+    assert json.loads(body)["duplication_percent"] == 0.5
+    assert json.loads(body)["dead_code_total"] == 10

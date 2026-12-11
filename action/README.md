@@ -19,6 +19,13 @@ jobs:
 | --- | --- |
 | `image` | `ghcr.io/jfms7s/quality-report:v0` |
 | `artifact-name` | `quality-report` |
+| `require-tight` | `auto` |
+
+`require-tight` makes the ratchet step fail when any metric is better than the baseline, so
+the baseline only ever moves down. `auto` does that on `pull_request` events only, `true`
+always, `false` never. The failing step prints the new baseline JSON between
+`BEGIN`/`END .quality-baseline.json` markers; commit it as `.quality-baseline.json` in the
+same PR.
 
 Besides the report artifact, the action uploads `.quality/details.json` (the offending
 functions and clones) as `<artifact-name>-details`, and a final step (`if: always()`)
