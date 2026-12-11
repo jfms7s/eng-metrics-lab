@@ -8,12 +8,28 @@ breaks recording nor silently moves the score.
 
 from __future__ import annotations
 
+import json
+import os
 from collections import Counter
-from collections.abc import Mapping
-from dataclasses import astuple, dataclass, fields
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import asdict, astuple, dataclass, fields
+from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
+from pathlib import Path, PurePath
 
 from quality_report.tools import warn
+
+TOOLS = ("stryker", "mutmut", "cargo-mutants", "gremlins")
+# A result file is known by its basename (M2) ...
+RESULT_FILES = {
+    "mutation.json": "stryker",
+    "mutmut-cicd-stats.json": "mutmut",
+    "outcomes.json": "cargo-mutants",
+    "gremlins.json": "gremlins",
+}
+# ... and never read under these: cargo-mutants' previous run, dependencies, git.
+SKIPPED_DIRS = frozenset({"mutants.out.old", "node_modules", ".git"})
+SUMMARY_SCHEMA = 1
 
 
 class MutationParseError(ValueError):
@@ -62,6 +78,22 @@ MUTMUT_STATUS = {
 # Keys of mutmut-cicd-stats.json that are not a status count.
 _MUTMUT_NOT_COUNTS = frozenset({"total", "check_was_interrupted_by_user"})
 
+CARGO_MUTANTS_STATUS = {
+    "CaughtMutant": "caught",
+    "Timeout": "timeout",
+    "MissedMutant": "missed",
+    "Unviable": "excluded",
+}
+
+GREMLINS_STATUS = {
+    "KILLED": "caught",
+    "TIMED OUT": "timeout",
+    "LIVED": "missed",
+    "NOT COVERED": "no_coverage",
+    "NOT VIABLE": "excluded",
+    "SKIPPED": "excluded",
+}
+
 
 def score(counts: Counts) -> Decimal | None:
     """The mutation score in percent, or None when no mutant was scored."""
@@ -94,18 +126,26 @@ def _object(data: object, what: str) -> dict:
     return data
 
 
+def _list_field(data: object, key: str, what: str) -> list:
+    value = _object(data, what).get(key)
+    if not isinstance(value, list):
+        raise MutationParseError(f"{what} has no {key!r} list")
+    return value
+
+
+def _str_field(data: object, key: str, what: str) -> str:
+    value = _object(data, what).get(key)
+    if not isinstance(value, str):
+        raise MutationParseError(f"{what} has no string {key!r}")
+    return value
+
+
 def _mutants(file_entry: object) -> list:
-    mutants = _object(file_entry, "a Stryker file entry").get("mutants")
-    if not isinstance(mutants, list):
-        raise MutationParseError("a Stryker file entry has no 'mutants' list")
-    return mutants
+    return _list_field(file_entry, "mutants", "a Stryker file entry")
 
 
 def _stryker_status(mutant: object) -> str:
-    status = _object(mutant, "a Stryker mutant").get("status")
-    if not isinstance(status, str):
-        raise MutationParseError("a Stryker mutant has no string 'status'")
-    return status
+    return _str_field(mutant, "status", "a Stryker mutant")
 
 
 def parse_stryker(data: object) -> Counts:
@@ -121,8 +161,12 @@ def parse_stryker(data: object) -> Counts:
     return _tally(STRYKER_STATUS, "Stryker", statuses)
 
 
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _is_count(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+    return _is_int(value) and value >= 0
 
 
 def parse_mutmut(data: object) -> Counts:
@@ -137,3 +181,175 @@ def parse_mutmut(data: object) -> Counts:
             "the mutmut stats hold a count that is not a whole number"
         )
     return _tally(MUTMUT_STATUS, "mutmut", counted)
+
+
+def _cargo_summaries(outcomes: list) -> Iterator[str]:
+    """Each mutant's summary; the baseline (unmutated) run is not a mutant (M6)."""
+    for outcome in outcomes:
+        summary = _str_field(outcome, "summary", "a cargo-mutants outcome")
+        if outcome.get("scenario") != "Baseline":
+            yield summary
+
+
+def parse_cargo_mutants(data: object) -> Counts:
+    """Counts from cargo-mutants' `mutants.out/outcomes.json`."""
+    outcomes = _list_field(data, "outcomes", "the cargo-mutants outcomes")
+    summaries = Counter(_cargo_summaries(outcomes))
+    return _tally(CARGO_MUTANTS_STATUS, "cargo-mutants", summaries)
+
+
+def _gremlins_mutations(file_entry: object) -> list:
+    return _list_field(file_entry, "mutations", "a Gremlins file entry")
+
+
+def parse_gremlins(data: object) -> Counts:
+    """Counts from Gremlins' JSON output; `files: null` means no mutant at all."""
+    report = _object(data, "the Gremlins report")
+    if "files" in report and report["files"] is None:
+        return Counts()
+    files = _list_field(report, "files", "the Gremlins report")
+    statuses = Counter(
+        _str_field(mutation, "status", "a Gremlins mutation")
+        for entry in files
+        for mutation in _gremlins_mutations(entry)
+    )
+    return _tally(GREMLINS_STATUS, "Gremlins", statuses)
+
+
+def _looks_stryker(data: dict) -> bool:
+    return "schemaVersion" in data and isinstance(data.get("files"), dict)
+
+
+def _looks_mutmut(data: dict) -> bool:
+    return _is_int(data.get("killed")) and _is_int(data.get("survived"))
+
+
+def _looks_cargo_mutants(data: dict) -> bool:
+    return isinstance(data.get("outcomes"), list) and "total_mutants" in data
+
+
+def _looks_gremlins(data: dict) -> bool:
+    files = data.get("files", "missing")
+    return "test_efficacy" in data and (files is None or isinstance(files, list))
+
+
+_SHAPES: tuple[tuple[str, Callable[[dict], bool]], ...] = (
+    ("stryker", _looks_stryker),
+    ("mutmut", _looks_mutmut),
+    ("cargo-mutants", _looks_cargo_mutants),
+    ("gremlins", _looks_gremlins),
+)
+
+_PARSERS: dict[str, Callable[[object], Counts]] = {
+    "stryker": parse_stryker,
+    "mutmut": parse_mutmut,
+    "cargo-mutants": parse_cargo_mutants,
+    "gremlins": parse_gremlins,
+}
+
+
+def detect_tool(data: object) -> str | None:
+    """The tool whose result-file shape `data` has, or None."""
+    if not isinstance(data, dict):
+        return None
+    return next((tool for tool, looks in _SHAPES if looks(data)), None)
+
+
+def parse_result(data: object, tool: str = "auto") -> tuple[str, Counts]:
+    """(tool, counts) for a decoded result file; `tool="auto"` detects the tool."""
+    if tool == "auto":
+        detected = detect_tool(data)
+        if detected is None:
+            raise MutationParseError("not a result file of a known mutation tool")
+        tool = detected
+    parser = _PARSERS.get(tool)
+    if parser is None:
+        raise MutationParseError(f"unknown mutation tool {repr(tool)[:40]}")
+    return tool, parser(data)
+
+
+@dataclass(frozen=True)
+class Part:
+    """One result file's counts."""
+
+    path: str
+    tool: str
+    counts: Counts
+
+
+def load_part(path: Path, tool: str = "auto") -> Part:
+    """Read and parse one result file; every parse failure names the path."""
+    try:
+        data = json.loads(path.read_bytes())
+    except (ValueError, RecursionError):  # JSONDecodeError, UnicodeDecodeError
+        raise MutationParseError(f"{path} is not valid JSON") from None
+    try:
+        tool, counts = parse_result(data, tool)
+    except MutationParseError as exc:
+        raise MutationParseError(f"{path}: {exc}") from None
+    return Part(str(path), tool, counts)
+
+
+def result_file_tool(path: PurePath) -> str | None:
+    """The tool whose result file this is, by name; None under a skipped directory."""
+    if SKIPPED_DIRS.intersection(path.parts):
+        return None
+    return RESULT_FILES.get(path.name)
+
+
+def _walk(directory: Path) -> Iterator[Path]:
+    for root, dirs, files in os.walk(directory):
+        dirs[:] = [d for d in dirs if d not in SKIPPED_DIRS]
+        yield from (Path(root, name) for name in files if name in RESULT_FILES)
+
+
+def find_result_files(paths: list[Path]) -> list[Path]:
+    """Result files under each directory, plus each existing file whatever its name."""
+    found: set[Path] = set()
+    for path in paths:
+        if path.is_dir():
+            found.update(_walk(path))
+        elif path.is_file():
+            found.add(path)
+    return sorted(found)
+
+
+def _single_tool(parts: list[Part]) -> str:
+    tools = sorted({part.tool for part in parts})
+    if not tools:
+        raise MutationParseError("no result file to summarise")
+    if len(tools) > 1:
+        raise MutationParseError(f"result files of several tools: {', '.join(tools)}")
+    return tools[0]
+
+
+def build_summary(
+    parts: list[Part],
+    *,
+    repo: str,
+    commit: str,
+    branch: str,
+    ci_system: str,
+    run_ref: str | None,
+    ran_at: datetime,
+) -> dict:
+    """The run's JSON summary: summed counts, score and per-file parts."""
+    tool = _single_tool(parts)
+    counts = sum((part.counts for part in parts), Counts())
+    value = score(counts)
+    if value is None:
+        raise MutationParseError("no mutant was scored (none reported or all excluded)")
+    return {
+        "schema": SUMMARY_SCHEMA,
+        "repo": repo,
+        "commit": commit,
+        "branch": branch,
+        "ci_system": ci_system,
+        "run_ref": run_ref,
+        "ran_at": ran_at.astimezone(UTC).isoformat(),
+        "tool": tool,
+        **asdict(counts),
+        "total": counts.total,
+        "score": float(value),
+        "parts": [{"path": part.path, **asdict(part.counts)} for part in parts],
+    }
