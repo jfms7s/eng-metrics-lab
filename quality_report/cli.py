@@ -11,9 +11,10 @@ from pathlib import Path
 
 import psycopg
 
-from quality_report import feedback, ratchet, store
+from quality_report import feedback, mutation, ratchet, store
 from quality_report import report as report_run
-from quality_report.tools import run_subcommand
+from quality_report.ci import resolve_context
+from quality_report.tools import run_subcommand, warn
 
 BASELINE_SCHEMA = 1
 
@@ -126,14 +127,86 @@ def _cmd_store(args: argparse.Namespace) -> int:
         with store.connect(url) as conn:
             inserted = store.insert_report(conn, report)
     except psycopg.Error as exc:
-        # libpq echoes fragments of a malformed connection string (password included),
-        # so never print its message: only the exception class and SQLSTATE.
-        detail = type(exc).__name__ + (
-            f" (sqlstate {exc.sqlstate})" if exc.sqlstate else ""
-        )
-        print(f"error: database error: {detail}", file=sys.stderr)
+        print(f"error: database error: {_db_error(exc)}", file=sys.stderr)
         return 1
     print("stored" if inserted else "already stored")
+    return 0
+
+
+def _db_error(exc: psycopg.Error) -> str:
+    # libpq echoes fragments of a malformed connection string (password included),
+    # so never print its message: only the exception class and SQLSTATE.
+    return type(exc).__name__ + (f" (sqlstate {exc.sqlstate})" if exc.sqlstate else "")
+
+
+def _relative_to_cwd(path: Path) -> Path:
+    """`path` relative to the working directory when it lies under it, else as given."""
+    cwd = Path.cwd()
+    absolute = Path(os.path.abspath(path))
+    return absolute.relative_to(cwd) if absolute.is_relative_to(cwd) else path
+
+
+def _load_mutation_part(path: Path, tool: str) -> mutation.Part:
+    try:
+        return mutation.load_part(path, tool)
+    except OSError:
+        # Name the path only: the OS message is not needed and the file is never echoed.
+        raise mutation.MutationParseError(f"cannot read {path}") from None
+
+
+def _mutation_summary(files: list[Path], tool: str) -> dict:
+    """The run's summary; raises MutationParseError for any unusable result file."""
+    parts = [_load_mutation_part(_relative_to_cwd(path), tool) for path in files]
+    ctx = resolve_context(os.environ, Path.cwd())
+    return mutation.build_summary(
+        parts,
+        repo=ctx.repo,
+        commit=ctx.commit,
+        branch=ctx.branch,
+        ci_system=ctx.ci_system,
+        run_ref=None if ctx.run is None else str(ctx.run),
+        ran_at=datetime.now(UTC),
+    )
+
+
+_NOT_STORED = "mutation score not stored"
+
+
+def _store_mutation(summary: dict) -> None:
+    """Insert the summary; every problem is a warning, never an exit code (M10)."""
+    url = os.environ.get("QUALITY_DB_URL")
+    if not url:
+        warn(f"{_NOT_STORED}: QUALITY_DB_URL is not set")
+        return
+    if summary["run_ref"] is None:
+        warn(f"{_NOT_STORED}: no run reference (CI_PIPELINE_NUMBER or QUALITY_RUN)")
+        return
+    try:
+        with store.connect(url) as conn:
+            inserted = store.insert_mutation_run(conn, summary)
+    except psycopg.Error as exc:
+        warn(f"{_NOT_STORED} ({_db_error(exc)})")
+        return
+    print("stored" if inserted else "already stored", file=sys.stderr)
+
+
+def _cmd_mutation(args: argparse.Namespace) -> int:
+    """Print the JSON summary; exit 2 for no result file, 1 for an unparseable one."""
+    files = mutation.find_result_files([Path(p) for p in args.paths])
+    if not files:
+        print(
+            f"error: no mutation result file found in {', '.join(args.paths)}",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        summary = _mutation_summary(files, args.tool)
+    except mutation.MutationParseError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(summary, indent=2))
+    if args.store:
+        _store_mutation(summary)
     return 0
 
 
@@ -193,6 +266,18 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--base", metavar="REF")
     p.add_argument("--max", type=int, default=20, metavar="N")
     p.set_defaults(func=_cmd_feedback)
+
+    p = sub.add_parser(
+        "mutation", help="print a mutation-test run's score as JSON (--store: Postgres)"
+    )
+    p.add_argument("--tool", choices=("auto", *mutation.TOOLS), default="auto")
+    p.add_argument(
+        "--store",
+        action="store_true",
+        help="also insert it with QUALITY_DB_URL; a failure only warns",
+    )
+    p.add_argument("paths", nargs="+", metavar="PATH")
+    p.set_defaults(func=_cmd_mutation)
     return parser
 
 

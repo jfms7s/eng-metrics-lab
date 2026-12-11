@@ -125,3 +125,53 @@ def insert_report(conn: psycopg.Connection, report: dict) -> bool:
     cur = conn.execute(_INSERT, params)
     conn.commit()
     return cur.rowcount == 1
+
+
+_MUTATION_COLUMNS = (
+    "repo",
+    "ci_system",
+    "run_ref",
+    "commit",
+    "branch",
+    "ran_at",
+    "tool",
+    "caught",
+    "timeout",
+    "missed",
+    "no_coverage",
+    "excluded",
+    "total",
+    "score",
+)
+
+_INSERT_MUTATION = (
+    f"INSERT INTO mutation_runs ({', '.join(_MUTATION_COLUMNS)}, parts, raw) "
+    f"VALUES ({', '.join(f'%({c})s' for c in _MUTATION_COLUMNS)}, %(parts)s, %(raw)s) "
+    "ON CONFLICT (repo, ci_system, run_ref) DO NOTHING"
+)
+
+
+def mutation_row(summary: dict) -> dict[str, object]:
+    """A mutation_runs row from the CLI's JSON summary; `raw` is the whole summary."""
+    row: dict[str, object] = {column: summary[column] for column in _MUTATION_COLUMNS}
+    return row | {"parts": summary["parts"], "raw": summary}
+
+
+def insert_mutation_run(conn: psycopg.Connection, summary: dict) -> bool:
+    """Insert the run; True if stored, False if (repo, ci_system, run_ref) already existed."""
+    row = mutation_row(summary)
+    params = row | {"parts": Jsonb(row["parts"]), "raw": Jsonb(row["raw"])}
+    cur = conn.execute(_INSERT_MUTATION, params)
+    conn.commit()
+    return cur.rowcount == 1
+
+
+def stored_mutation_refs(
+    conn: psycopg.Connection, repo: str, ci_system: str
+) -> set[str]:
+    """The run_refs already stored for this repo and CI system."""
+    cur = conn.execute(
+        "SELECT run_ref FROM mutation_runs WHERE repo = %s AND ci_system = %s",
+        (repo, ci_system),
+    )
+    return {run_ref for (run_ref,) in cur.fetchall()}

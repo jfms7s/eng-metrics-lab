@@ -14,9 +14,17 @@ ROLES = {
 }
 # role key -> (privileges, tables)
 _TABLE_GRANTS = {
-    "writer": ("INSERT", ["quality_reports"]),
-    "collector": ("SELECT, INSERT, UPDATE, DELETE", ["quality_reports", "hotspots"]),
-    "grafana": ("SELECT", ["quality_reports", "hotspots"]),
+    "writer": ("INSERT", ["quality_reports", "mutation_runs"]),
+    "collector": (
+        "SELECT, INSERT, UPDATE, DELETE",
+        ["quality_reports", "hotspots", "mutation_runs"],
+    ),
+    "grafana": ("SELECT", ["quality_reports", "hotspots", "mutation_runs"]),
+}
+# table -> its ON CONFLICT key, which an INSERT ... ON CONFLICT needs SELECT on.
+_CONFLICT_KEYS = {
+    "quality_reports": ("repo", "commit", "branch"),
+    "mutation_runs": ("repo", "ci_system", "run_ref"),
 }
 
 
@@ -35,13 +43,16 @@ def _ensure_role(cur: psycopg.Cursor, role: str, password: str) -> None:
 
 
 def _grant_conflict_key_select(cur: psycopg.Cursor, role: sql.Identifier) -> None:
-    # INSERT ... ON CONFLICT (repo, commit, branch) needs SELECT on those key columns.
-    # Only the key; the writer still cannot read `raw` or any metric.
-    cur.execute(
-        sql.SQL("GRANT SELECT (repo, commit, branch) ON quality_reports TO {}").format(
-            role
+    # INSERT ... ON CONFLICT (key) needs SELECT on the key columns. Only the key; the
+    # writer still cannot read `raw`, any metric or any count.
+    for table, key in _CONFLICT_KEYS.items():
+        cur.execute(
+            sql.SQL("GRANT SELECT ({}) ON {} TO {}").format(
+                sql.SQL(", ").join(map(sql.Identifier, key)),
+                sql.Identifier(table),
+                role,
+            )
         )
-    )
 
 
 def migrate(admin_url: str, passwords: dict[str, str]) -> None:
