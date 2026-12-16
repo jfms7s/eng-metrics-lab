@@ -1,8 +1,8 @@
 # quality-report CI image: the CLI plus the analysis tools it shells out to.
 # amd64 only. No USER directive: Woodpecker steps share a root-owned workspace.
-FROM docker.io/library/node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS node
+FROM docker.io/library/node:26-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f AS node
 
-FROM docker.io/library/node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS machete
+FROM docker.io/library/node:26-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f AS machete
 ARG MACHETE_VERSION=0.9.2
 ARG MACHETE_SHA256=48200087f54c55aabcd4db4af1e25742b49846c02a1b1bfa134711945b35b2e9
 RUN apt-get update \
@@ -13,7 +13,7 @@ RUN apt-get update \
     && tar -xzf /tmp/machete.tgz -C /tmp --strip-components=1 \
        "cargo-machete-v${MACHETE_VERSION}-x86_64-unknown-linux-musl/cargo-machete"
 
-FROM docker.io/library/python:3.13.16-slim-bookworm@sha256:73aa5faee130c60da030e105ec971ccf57473fbd22ce73bd6fc9ba99a40b838d
+FROM docker.io/library/python:3.15.3-slim-bookworm@sha256:703fe652e2a2e47adbeaad9e7513221004a80f013c7c2e01a5ddccf2854c43cc
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
