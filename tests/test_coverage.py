@@ -517,7 +517,7 @@ def test_config_coverage_languages_must_be_list(tmp_path):
         load_config(tmp_path)
 
 
-# --- Rust test code (ruling R35) ---
+# --- Rust test code ---
 
 _RUST_LIB = (
     "pub fn p(x: u8) -> u8 {\n"  # 1

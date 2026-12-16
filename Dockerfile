@@ -1,13 +1,5 @@
 # quality-report CI image: the CLI plus the analysis tools it shells out to.
-# amd64 only. No USER directive on purpose: Woodpecker steps share a root-owned
-# workspace; the GitHub composite action passes --user itself.
-# The base is the official Python 3.13 image so vulture parses 3.12+ syntax (PEP 695
-# generics and the like); Node 22 for jscpd is copied in from the official Node image.
-# Base images are pinned by digest (the multi-arch index; Dependabot bumps them), Python
-# packages come from docker/requirements.txt with hashes, and jscpd's npm tree from
-# docker/package-lock.json. The apt packages are not pinned: they come from the current
-# bookworm repositories and can change between rebuilds. The README says how to
-# regenerate the locks.
+# amd64 only. No USER directive: Woodpecker steps share a root-owned workspace.
 FROM docker.io/library/node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS node
 
 FROM docker.io/library/node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS machete

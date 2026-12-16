@@ -63,7 +63,7 @@ def score_functions(
 
     Test code is not scored: a function in a test file (`is_test_file`, or a Rust
     test file in `data.test_files`) is only counted, so test files a runner leaves
-    out don't read as missing data (ruling R35). A function with no instrumented
+    out don't read as missing data. A function with no instrumented
     lines (a declaration, a type, Rust test code) is neither scored nor counted as
     lacking data. A function in a file of an untested language is not counted at all.
     """

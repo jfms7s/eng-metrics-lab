@@ -1,4 +1,4 @@
-"""Weekly hotspots: churn × complexity per file (spec §9). File level only, never per author."""
+"""Weekly hotspots: churn × complexity per file. File level only, never per author."""
 
 from __future__ import annotations
 
@@ -97,7 +97,7 @@ def week_of(moment: datetime) -> date:
 def production_functions(
     functions: list[FunctionStat], rust: RustTestCode
 ) -> list[FunctionStat]:
-    """`functions` minus test code, by the report's test-gap rules (ruling H12).
+    """`functions` minus test code, by the report's test-gap rules.
 
     Test files by their language's conventions, Rust integration-test files, and Rust
     functions starting inside `#[cfg(test)]` code. A fix commit usually adds a test, so
@@ -113,7 +113,7 @@ def production_functions(
 def rank_hotspots(
     commits: list[Commit], functions: list[FunctionStat], exclude: list[str]
 ) -> list[FileHotspot]:
-    """Every candidate file with churn, ranked by score (spec §9, rulings H1, H5, H7).
+    """Every candidate file with churn, ranked by score.
 
     Candidates are the files lizard parsed that `exclude` keeps; both score maxima are
     taken over them. Files without churn in `commits` are not returned.

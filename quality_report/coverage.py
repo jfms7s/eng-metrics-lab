@@ -518,7 +518,7 @@ def _strip_test_lines(cov: FileCoverage, path: str, test_code: RustTestCode) -> 
 def _drop_rust_test_code(
     files: dict[str, FileCoverage], repo: Path, exclude: list[str]
 ) -> tuple[set[str], int]:
-    """Remove Rust test code from `files` in place (ruling R35).
+    """Remove Rust test code from `files` in place.
 
     Test files go entirely; test lines (and the branches on them) go from the other
     Rust files. Returns the test files found in the repo and the instrumented lines

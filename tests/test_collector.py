@@ -431,7 +431,7 @@ def test_db_rejected_report_is_failed_rolled_back_and_run_continues(
     assert "DataError" in captured.err and "dbpass" not in captured.out + captured.err
 
 
-# --- untrusted artifact contents (ruling R19) ---
+# --- untrusted artifact contents ---
 
 
 def _one_artifact(art, body):
@@ -634,7 +634,7 @@ def test_download_does_not_retry_404(monkeypatch):
         assert server.requests == 1
 
 
-# --- unreadable archives (review 2026-12-07, P1) ---
+# --- unreadable archives ---
 
 _LOCAL_HEADER = 30  # fixed part of a zip local file header
 

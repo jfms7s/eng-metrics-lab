@@ -1,4 +1,4 @@
-"""Rust test code: the lines and files coverage must leave out (ruling R35).
+"""Rust test code: the lines and files coverage must leave out.
 
 cargo-llvm-cov instruments every compiled line, and Rust keeps unit tests beside
 production code, so inline test modules inflate a Rust coverage total. This finds

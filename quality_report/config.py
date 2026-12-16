@@ -26,7 +26,7 @@ DEFAULT_EXCLUDES: tuple[str, ...] = (
     "go.sum",
     "**/migrations/**",
     "**/__snapshots__/**",
-    # Generated protobuf/gRPC code, by the generators' own file names (ruling R35).
+    # Generated protobuf/gRPC code, by the generators' own file names.
     "*.pb.go",
     "*.pb.gw.go",
     "*_pb.ts",
