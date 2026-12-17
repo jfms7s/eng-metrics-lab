@@ -12,8 +12,12 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - uses: jfms7s/eng-metrics-lab/action@v0
+      - uses: jfms7s/eng-metrics-lab/action@v0.6.0  # or a full commit SHA
 ```
+
+Pin the action to a release tag (`vX.Y.Z`) or a commit SHA. There is no moving `v0` git tag:
+the release workflow no longer moves it, and the old `v0` tag stays at 0.6.0. The image the
+action runs still defaults to the moving `:v0` image tag; pass `image:` to pin that too.
 
 | Input | Default |
 | --- | --- |

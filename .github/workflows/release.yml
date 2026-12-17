@@ -2,8 +2,9 @@ name: release
 # Publishes ghcr.io/jfms7s/quality-report:X.Y.Z and :v0, which the quality-report action pulls by
 # default. Gates, all before the first push: tag equals the package version, the tagged commit is
 # on main, the full CI passes on it, the built image runs, X.Y.Z is not already published, and the
-# tag still points at the commit this run built. :v0 and the v0 git tag only move forward: they
-# follow X.Y.Z only when it is the highest v0.*.* release tag.
+# tag still points at the commit this run built. :v0 only moves forward: it follows X.Y.Z only
+# when it is the highest v0.*.* release tag. The workflow does not move any git tag: a tag ruleset
+# limits creating, moving and deleting v* tags to admins, so pin the action to vX.Y.Z or a SHA.
 on:
   push:
     tags: ["v*.*.*"]
@@ -52,12 +53,11 @@ jobs:
   # at the overwrite check and :v0 stays behind. Either release X.Y.Z+1, or finish by hand (only
   # when X.Y.Z is the highest v0 release):
   #   docker buildx imagetools create -t ghcr.io/jfms7s/quality-report:v0 ghcr.io/jfms7s/quality-report:X.Y.Z
-  #   git push -f origin 'vX.Y.Z^{commit}:refs/tags/v0'
   release:
     needs: [preflight, ci]
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
       packages: write
     env:
       IMAGE: ghcr.io/jfms7s/quality-report
@@ -115,7 +115,7 @@ jobs:
             if [[ "$highest" == "$GITHUB_REF_NAME" ]]; then
               move=true
             else
-              echo "::notice::$highest is newer than $GITHUB_REF_NAME; leaving :v0 and the v0 tag alone"
+              echo "::notice::$highest is newer than $GITHUB_REF_NAME; leaving :v0 alone"
             fi
           fi
           echo "move=$move" >>"$GITHUB_OUTPUT"
@@ -142,9 +142,3 @@ jobs:
         run: |
           set -euo pipefail
           docker push "$IMAGE:v0"
-      - name: Move the v0 tag to this release
-        if: steps.v0.outputs.move == 'true'
-        run: |
-          set -euo pipefail
-          git tag -f v0
-          git push -f origin v0
