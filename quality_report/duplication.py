@@ -7,6 +7,10 @@ from quality_report.complexity import _relative
 from quality_report.tools import run_tool, warn
 
 REPORT_NAME = "jscpd-report.json"
+# jscpd skips files over this size (its default is 1mb). jscpd 5 has no cap on a file's
+# line count; 4.x skipped files over 1000 lines, so large files fell out of the figure.
+# `--max-lines` is not passed: in jscpd 5 it caps the length of a clone, not of a file.
+MAX_FILE_SIZE = "5mb"
 _GLOB_CHARS = set("*?[")
 
 
@@ -58,13 +62,16 @@ def run_jscpd(
     repo: Path, exclude: list[str], min_tokens: int, out_dir: Path, formats: list[str]
 ) -> Path | None:
     """Run jscpd over the repo; the JSON report path, or None (with a warning) on any failure."""
+    globs = jscpd_ignore_globs(exclude)
     cmd = [
         "jscpd",
         "--min-tokens", str(min_tokens),
+        "--max-size", MAX_FILE_SIZE,
         "--format", ",".join(formats),
         "--reporters", "json",
         "--output", str(out_dir),
-        "--ignore", ",".join(jscpd_ignore_globs(exclude)),
+        # jscpd 5 reads an empty `--ignore ""` as "ignore everything".
+        *(["--ignore", ",".join(globs)] if globs else []),
         "--silent",
         str(repo),
     ]  # fmt: skip

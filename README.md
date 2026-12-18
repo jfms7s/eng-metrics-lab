@@ -33,6 +33,10 @@ Since 0.6.0:
 
 - **`quality-report mutation`** reads a mutation-test run's result files (Stryker, mutmut, cargo-mutants, Gremlins), prints one score on a common rule as JSON and, with `--store`, records it in the `mutation_runs` table (below). `quality-collector collect` does the same for the `mutation-report` artifacts of the GitHub repos in `QUALITY_MUTATION_REPOS`.
 
+Since 0.7.0:
+
+- **Duplication covers files of any length.** The image ships jscpd 5 (was 4.3.0). jscpd 4.3.0 skipped files over 1000 lines, so the biggest files had no duplication figure, and a file growing past 1000 lines moved the percentage with no code duplicated or removed. jscpd 5 has no line cap, and quality-report raises its file-size cap from 1 MB to 5 MB. **Every repo's duplication figure shifts** when it moves to this image (tompero's main: 1.16 % → 2.89 %), so re-baseline `.quality-baseline.json` in the PR that bumps the image, and read a before/after across the bump as a step in the series, not a change in the code.
+
 ## Hotspots (`quality-collector hotspots`)
 
 Run weekly by the homelab collector. For each repo in `QUALITY_HOTSPOT_REPOS` (comma-separated, owner `QUALITY_GITHUB_OWNER`) it makes a blob-less clone of the default branch with `GITHUB_TOKEN` (sent as an HTTP header, never in a URL or argument), then:
