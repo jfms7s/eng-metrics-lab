@@ -120,6 +120,38 @@ def test_run_lizard_skips_generated_protobuf_code(tmp_path):
     ]
 
 
+@pytest.mark.tools
+@pytest.mark.skipif(shutil.which("lizard") is None, reason="lizard not installed")
+def test_lizard_parses_typescript_fold_triggers():
+    # lizard 1.24.1 lost track of function boundaries after each of these constructs and
+    # counted the following functions into the enclosing one (CC 41 for a 44-line method in
+    # firstdime#411); it also counted every `??` as two branches. Pin the correct parse so a
+    # lizard bump that brings either back fails here.
+    repo = Path("tests/fixtures/ts-lizard-folds")
+    out = run_lizard(repo, [])
+    assert out is not None
+    named = {
+        (f.file, f.name.split("(")[0].strip(), f.start, f.end, f.ccn)
+        for f in parse_lizard_csv(out, repo)
+        if not f.name.startswith("(anonymous)")
+    }
+    assert named == {
+        ("arrow-then-object-arg.ts", "apply", 2, 4, 1),
+        ("arrow-then-object-arg.ts", "second", 5, 8, 2),
+        ("arrow-then-object-arg.ts", "third", 9, 12, 2),
+        ("comparison-in-ternary.ts", "page", 1, 7, 2),
+        ("comparison-in-ternary.ts", "subtreeIds", 8, 11, 2),
+        ("comparison-in-ternary.ts", "format", 12, 15, 2),
+        ("nested-template-literal.ts", "check", 1, 3, 1),
+        ("nested-template-literal.ts", "after", 4, 7, 2),
+        ("nested-template-literal.ts", "after2", 8, 11, 2),
+        ("jsx-spread-props.tsx", "CompareTab", 1, 3, 1),
+        ("jsx-spread-props.tsx", "chanceOf", 4, 7, 2),
+        ("jsx-spread-props.tsx", "syntheticAccount", 8, 11, 2),
+        ("nullish-defaults.ts", "mapRow", 1, 7, 4),  # 1 + one branch per `??`
+    }
+
+
 def test_run_tool_timeout_warns_and_returns_none(monkeypatch, capsys):
     import subprocess
 
