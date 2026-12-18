@@ -36,6 +36,7 @@ Since 0.6.0:
 Since 0.7.0:
 
 - **Duplication covers files of any length.** The image ships jscpd 5 (was 4.3.0). jscpd 4.3.0 skipped files over 1000 lines, so the biggest files had no duplication figure, and a file growing past 1000 lines moved the percentage with no code duplicated or removed. jscpd 5 has no line cap, and quality-report raises its file-size cap from 1 MB to 5 MB. **Every repo's duplication figure shifts** when it moves to this image (tompero's main: 1.16 % → 2.89 %), so re-baseline `.quality-baseline.json` in the PR that bumps the image, and read a before/after across the bump as a step in the series, not a change in the code.
+- **TypeScript complexity is parsed correctly.** The image ships lizard 1.26.1 (was 1.24.1). lizard 1.24.1 lost track of function boundaries after some TypeScript constructs (an arrow-function argument followed by an object argument, a `<` comparison inside a ternary, a template literal nested in another, JSX spread props) and counted every following function into the one where the parse went wrong, inflating it and hiding the rest. It also counted each `??` as two branches. TypeScript repos' complexity counts, `max` and hotspot scores shift with this image too; treat the bump as a step in the series. `tests/fixtures/ts-lizard-folds/` pins the fixed parse.
 
 ## Hotspots (`quality-collector hotspots`)
 
