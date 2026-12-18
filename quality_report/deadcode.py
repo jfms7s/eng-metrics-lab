@@ -4,6 +4,7 @@ import json
 import os
 import re
 import tempfile
+import tomllib
 from fnmatch import fnmatch
 from pathlib import Path
 
@@ -135,6 +136,46 @@ def count_dead_code_allows(repo: Path, exclude: list[str]) -> int:
     return total
 
 
+def _machete_ignored(manifest: dict) -> int:
+    """Entries in a manifest's `[package|workspace.metadata.cargo-machete] ignored` lists."""
+    total = 0
+    for section in ("package", "workspace"):
+        ignored = (
+            manifest.get(section, {})
+            .get("metadata", {})
+            .get("cargo-machete", {})
+            .get("ignored", [])
+        )
+        if not isinstance(ignored, list):
+            raise TypeError(f"ignored is a {type(ignored).__name__}, not a list")
+        total += len(ignored)
+    return total
+
+
+def count_machete_ignored(repo: Path, exclude: list[str]) -> int:
+    """Crates listed in cargo-machete's `ignored` lists of non-excluded Cargo.toml files.
+
+    An ignored crate drops out of cargo-machete's unused list, so it is counted as
+    suppressed dead code, like a `#[allow(dead_code)]`. A manifest that cannot be read
+    or has an unexpected shape counts 0, with a warning.
+    """
+    total = 0
+    for root, dirs, files in os.walk(repo):
+        rel_root = Path(root).relative_to(repo)
+        dirs[:] = [d for d in dirs if not is_excluded(rel_root / d, exclude)]
+        if "Cargo.toml" not in files or is_excluded(rel_root / "Cargo.toml", exclude):
+            continue
+        rel = rel_root / "Cargo.toml"
+        try:
+            manifest = tomllib.loads((Path(root) / "Cargo.toml").read_text())
+            total += _machete_ignored(manifest)
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            warn(
+                f"could not read cargo-machete ignores in {rel} ({type(exc).__name__}); skipped"
+            )
+    return total
+
+
 def count_machete_crates(output: str) -> int:
     """Count unused crates in cargo-machete stdout (one tab-indented crate name per line)."""
     return sum(1 for line in output.splitlines() if _MACHETE_CRATE.match(line))
@@ -179,7 +220,8 @@ def scan_rust(repo: Path, exclude: list[str]) -> dict[str, int] | None:
     if unused is None:
         return None
     return {
-        "suppressed": count_dead_code_allows(repo, exclude),
+        "suppressed": count_dead_code_allows(repo, exclude)
+        + count_machete_ignored(repo, exclude),
         "unused_dependencies": unused,
     }
 
