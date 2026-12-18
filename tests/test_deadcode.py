@@ -53,6 +53,33 @@ def test_parse_knip_maps_kinds():
     assert k["unused_symbols"] == 1  # enum/class members
 
 
+def test_parse_knip_6_report_matches_knip_5():
+    """knip 6 drops the top-level `files` list; each unused file is an `issues` row."""
+    knip5 = parse_knip(Path("tests/fixtures/knip-sample.json"))
+    knip6 = parse_knip(Path("tests/fixtures/knip6-sample.json"))
+    assert knip6 == knip5
+    assert knip6["unused_files"] == 1
+
+
+def test_parse_knip_6_clean_report_is_zero(tmp_path):
+    assert _knip(tmp_path, {"issues": []}) == {
+        "unused_files": 0,
+        "unused_exports": 0,
+        "unused_dependencies": 0,
+        "unused_symbols": 0,
+    }
+
+
+def test_parse_knip_6_counts_each_unused_file_once(tmp_path):
+    rows = [
+        {"file": "a.ts", "files": [{"name": "a.ts"}], "exports": []},
+        {"file": "b.ts", "files": [{"name": "b.ts"}]},
+        {"file": "c.ts", "files": [], "exports": [{"name": "x"}]},
+    ]
+    k = _knip(tmp_path, {"issues": rows})
+    assert k["unused_files"] == 2 and k["unused_exports"] == 1
+
+
 def test_parse_knip_empty_file_is_none(tmp_path, capsys):
     (tmp_path / "f.json").write_text("")
     assert parse_knip(tmp_path / "f.json") is None
@@ -188,7 +215,16 @@ def test_parse_knip_malformed_is_none_with_warning(tmp_path, capsys, payload):
 
 
 @pytest.mark.parametrize(
-    "payload", [{"vulture": ["x"]}, {"files": []}, {"issues": []}, {}, []]
+    "payload",
+    [
+        {"vulture": ["x"]},
+        {"files": []},
+        {"issues": [{"name": "no-file-key"}]},
+        {"issues": ["not-a-record"]},
+        {"issues": 7},
+        {},
+        [],
+    ],
 )
 def test_parse_knip_requires_files_and_issues_keys(tmp_path, capsys, payload):
     assert _knip(tmp_path, payload) is None
