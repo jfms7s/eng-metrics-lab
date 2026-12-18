@@ -1,12 +1,15 @@
 import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
 
+from quality_report import duplication
 from quality_report.config import DEFAULT_EXCLUDES
 from quality_report.duplication import (
     duplication_formats,
     jscpd_ignore_globs,
+    parse_jscpd_clones,
     parse_jscpd_report,
     run_jscpd,
 )
@@ -80,6 +83,55 @@ def test_run_jscpd_honours_excludes(tmp_path):
         repo, list(DEFAULT_EXCLUDES), 50, tmp_path / "out2", ["typescript"]
     )
     assert parse_jscpd_report(report, 50)["clones"] == 1
+
+
+def test_run_jscpd_lifts_size_cap_but_not_clone_length(monkeypatch, tmp_path):
+    """Large files stay in the figure: `--max-size` is raised and `--max-lines` is never passed.
+
+    In jscpd 5 `--max-lines` caps a clone's length, so passing it would drop long clones.
+    """
+    seen: list[list[str]] = []
+
+    def fake_run_tool(cmd, **_):
+        seen.append(cmd)
+        (tmp_path / "out").mkdir(exist_ok=True)
+        (tmp_path / "out" / duplication.REPORT_NAME).write_text("{}")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(duplication, "run_tool", fake_run_tool)
+    assert run_jscpd(tmp_path, [], 50, tmp_path / "out", ["python"]) is not None
+    (cmd,) = seen
+    assert cmd[cmd.index("--max-size") + 1] == duplication.MAX_FILE_SIZE == "5mb"
+    assert "--max-lines" not in cmd and "-x" not in cmd
+    # No excludes: no `--ignore ""`, which jscpd 5 reads as "ignore every file".
+    assert "--ignore" not in cmd
+
+    seen.clear()
+    run_jscpd(tmp_path, ["node_modules"], 50, tmp_path / "out", ["python"])
+    (cmd,) = seen
+    assert cmd[cmd.index("--ignore") + 1] == "**/node_modules/**,**/node_modules"
+
+
+@pytest.mark.tools
+@pytest.mark.skipif(shutil.which("jscpd") is None, reason="jscpd not installed")
+def test_run_jscpd_measures_files_over_1000_lines(tmp_path):
+    """jscpd 4.x skipped files over 1000 lines by default; a clone in one must still count."""
+    block = "\n".join(
+        f"def helper_{i}(a, b):\n    total = a * {i} + b\n    if total > {i}:\n"
+        f"        return total - b * {i}\n    return total + a"
+        for i in range(12)
+    )
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for name in ("big_a.py", "big_b.py"):
+        padding = "\n".join(f"{name[:-3]}_{k} = {k}" for k in range(1200))
+        (repo / name).write_text(f"{padding}\n{block}\n")
+    report = run_jscpd(repo, list(DEFAULT_EXCLUDES), 50, tmp_path / "out", ["python"])
+    assert report is not None
+    summary = parse_jscpd_report(report, 50)
+    assert summary["clones"] >= 1 and summary["duplicated_lines"] >= 50
+    pairs = {(c["a"]["file"], c["b"]["file"]) for c in parse_jscpd_clones(report, repo)}
+    assert pairs == {("big_a.py", "big_b.py")}
 
 
 def test_duplication_formats_derived_from_languages():
