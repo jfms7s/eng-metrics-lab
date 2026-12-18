@@ -18,9 +18,11 @@ KINDS = (
     "suppressed",
 )
 
-# Shape of `knip --reporter json` (5.x): a top-level `files` list plus an `issues`
-# list with one record per file. List-valued fields hold findings directly;
-# `enumMembers` / `classMembers` map each enum/class name to its unused members.
+# Shape of `knip --reporter json`: an `issues` list with one record per file.
+# 5.x adds a top-level `files` list of unused files. 6.x has no top-level `files`;
+# an unused file is a record whose own `files` list is non-empty. List-valued fields
+# hold findings directly; `enumMembers` / `classMembers` map each enum/class name to
+# its unused members in 5.x, and 6.x lists `enumMembers` flat (no `classMembers`).
 _KNIP_LIST_FIELDS = {
     "unused_dependencies": (
         "dependencies",
@@ -52,8 +54,9 @@ _MACHETE_CRATE = re.compile(r"^\t\S+$")
 def parse_knip(path: Path) -> dict[str, int] | None:
     """Dead-code counts from a knip JSON fragment; None if absent or unusable.
 
-    A usable fragment is a JSON object carrying both of knip's top-level keys,
-    `files` and `issues`; anything else (e.g. another tool's output) is rejected.
+    A usable fragment is a JSON object in knip 5's shape (top-level `files` and
+    `issues`) or knip 6's (only `issues`, a list of records that each name their
+    `file`); anything else (e.g. another tool's output) is rejected.
     """
     if not path.exists():
         return None
@@ -62,7 +65,7 @@ def parse_knip(path: Path) -> dict[str, int] | None:
     except (OSError, ValueError) as exc:
         warn(f"knip fragment {path} is not valid JSON ({exc}); skipped")
         return None
-    if not isinstance(data, dict) or not {"files", "issues"} <= data.keys():
+    if not _is_knip_report(data):
         warn(f"knip fragment {path} is empty or not a knip report; skipped")
         return None
 
@@ -71,6 +74,18 @@ def parse_knip(path: Path) -> dict[str, int] | None:
     except (TypeError, AttributeError) as exc:
         warn(f"knip fragment {path} has an unexpected shape ({exc}); skipped")
         return None
+
+
+def _is_knip_report(data: object) -> bool:
+    """True for a knip 5 report (`files` and `issues`) or a knip 6 one (`issues` rows with `file`)."""
+    if not isinstance(data, dict) or "issues" not in data:
+        return False
+    if "files" in data:
+        return True
+    issues = data["issues"]
+    return isinstance(issues, list) and all(
+        isinstance(record, dict) and "file" in record for record in issues
+    )
 
 
 def _len_of(value: object) -> int:
@@ -88,8 +103,12 @@ def _count_knip(data: dict) -> dict[str, int]:
     counts = dict.fromkeys(
         ("unused_files", "unused_exports", "unused_dependencies", "unused_symbols"), 0
     )
-    counts["unused_files"] = _len_of(data.get("files"))
+    knip5 = "files" in data
+    if knip5:
+        counts["unused_files"] = _len_of(data["files"])
     for record in data.get("issues") or []:
+        if not knip5 and _len_of(record.get("files")):
+            counts["unused_files"] += 1
         for kind, fields in _KNIP_LIST_FIELDS.items():
             counts[kind] += sum(_len_of(record.get(f)) for f in fields)
         counts["unused_symbols"] += sum(
