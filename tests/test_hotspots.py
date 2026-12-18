@@ -360,9 +360,13 @@ ROWS = [
 
 class FakeConn:
     rollbacks = 0
+    closed = False
 
     def rollback(self):
         self.rollbacks += 1
+
+    def close(self):
+        self.closed = True
 
     def __enter__(self):
         return self
@@ -452,6 +456,63 @@ def test_hotspots_connection_error_is_secret_safe(cli, monkeypatch, capsys):
     assert main(["hotspots"]) == 1
     err = capsys.readouterr().err
     assert "OperationalError" in err and "dbpass" not in err
+
+
+def _lost_once(cli, monkeypatch, fail_times):
+    """store_hotspots loses the connection on beta's first `fail_times` attempts."""
+    conns = []
+    monkeypatch.setattr(
+        cmain, "connect", lambda url: conns.append(FakeConn()) or conns[-1]
+    )
+    monkeypatch.setattr(cmain.time, "sleep", lambda s: None)
+    attempts = {"beta": 0}
+
+    def store(conn, repo, week, rows):
+        if repo == "beta" and attempts["beta"] < fail_times:
+            attempts["beta"] += 1
+            raise psycopg.OperationalError("server closed postgresql://u:dbpass@h/q")
+        cli["store"].append((repo, conn))
+
+    monkeypatch.setattr(cmain, "store_hotspots", store)
+    monkeypatch.setattr(cmain, "clone", lambda url, dest, env: None)
+    monkeypatch.setenv("QUALITY_HOTSPOT_REPOS", "beta,delta")
+    return conns
+
+
+def test_hotspots_reconnects_once_after_a_lost_connection(cli, monkeypatch, capsys):
+    conns = _lost_once(cli, monkeypatch, fail_times=1)
+    assert main(["hotspots"]) == 0
+    assert len(conns) == 2 and conns[0].closed and conns[1].closed
+    assert cli["store"] == [("beta", conns[1]), ("delta", conns[1])]
+    captured = capsys.readouterr()
+    assert (
+        "beta: database connection lost (OperationalError); reconnecting"
+        in captured.err
+    )
+    assert "dbpass" not in captured.err
+    assert [line.split()[0] for line in captured.out.splitlines()] == ["beta", "delta"]
+
+
+def test_hotspots_second_lost_connection_ends_the_run(cli, monkeypatch, capsys):
+    conns = _lost_once(cli, monkeypatch, fail_times=2)
+    assert main(["hotspots"]) == 1
+    assert len(conns) == 2 and all(c.closed for c in conns)
+    assert cli["store"] == []
+    err = capsys.readouterr().err
+    assert "error: database error while storing beta: OperationalError" in err
+    assert "dbpass" not in err
+
+
+def test_hotspots_connect_failure_names_the_phase(cli, monkeypatch, capsys):
+    def boom(url):
+        raise psycopg.OperationalError(f"could not connect {url}")
+
+    monkeypatch.setattr(cmain, "connect", boom)
+    assert main(["hotspots"]) == 1
+    assert cli["clone"] == []
+    err = capsys.readouterr().err
+    assert "error: database error while connecting: OperationalError" in err
+    assert "dbpass" not in err
 
 
 def _rows(conn, repo):

@@ -47,7 +47,7 @@ Run weekly by the homelab collector. For each repo in `QUALITY_HOTSPOT_REPOS` (c
 - **complexity** and **nloc**: lizard's cyclomatic complexity and NLOC summed over the file's functions, with the same excludes as the report (defaults plus the repo's `.quality.yml`). Test code is left out by the test gap's rules (test files, Rust integration tests and `#[cfg(test)]` code): a fix usually adds a test, so test files would rank on the fixes themselves. Files lizard doesn't parse are skipped, so YAML- or HCL-only repos get no rows.
 - **score** = (churn / max churn) × (complexity / max complexity), maxima over the parsed files; **rank** orders every file with churn.
 
-Rows go to the `hotspots` table under the week's Monday (UTC), replacing that repo's rows for the week. A repo that can't be cloned or measured keeps its earlier weeks and makes the run exit 1.
+Rows go to the `hotspots` table under the week's Monday (UTC), replacing that repo's rows for the week. A repo that can't be cloned or measured keeps its earlier weeks and makes the run exit 1. A lost database connection (a Postgres restart, say) is retried once on a fresh connection after 5 seconds; a second loss ends the run with `error: database error while storing <repo>: <class>`. A failure to connect at the start says `while connecting`.
 
 ## Mutation scores (`quality-report mutation`)
 

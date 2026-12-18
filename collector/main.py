@@ -6,6 +6,7 @@ import argparse
 import os
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -356,6 +357,40 @@ def _hotspots_line(repo: str, week, result: RepoHotspots) -> str:
     )
 
 
+# Seconds to wait before reconnecting after a lost connection (e.g. a Postgres restart).
+_RECONNECT_DELAY = 5
+
+
+def _close_quietly(conn) -> None:
+    try:
+        conn.close()
+    except psycopg.Error:
+        pass
+
+
+def _store_reconnecting(url: str, conn, repo: str, week, rows):
+    """Store `repo`'s rows; on a lost connection, reconnect once and retry.
+
+    Returns the connection to keep using. store_hotspots replaces the week's rows in
+    one transaction, so a retry never leaves half a week. A second connection-level
+    failure propagates.
+    """
+    try:
+        store_hotspots(conn, repo, week, rows)
+        return conn
+    except psycopg.OperationalError as exc:
+        warn(f"{repo}: database connection lost ({db_error(exc)}); reconnecting")
+    _close_quietly(conn)
+    time.sleep(_RECONNECT_DELAY)
+    conn = connect(url)
+    try:
+        store_hotspots(conn, repo, week, rows)
+    except BaseException:
+        _close_quietly(conn)
+        raise
+    return conn
+
+
 def _cmd_hotspots(_args: argparse.Namespace) -> int:
     missing = _missing(
         [
@@ -376,31 +411,42 @@ def _cmd_hotspots(_args: argparse.Namespace) -> int:
     env = git_env(os.environ["GITHUB_TOKEN"])
     week = week_of(datetime.now(UTC))
 
+    url = os.environ["QUALITY_COLLECTOR_URL"]
+    try:
+        conn = connect(url)
+    except psycopg.Error as exc:
+        print(
+            f"error: database error while connecting: {db_error(exc)}", file=sys.stderr
+        )
+        return 1
     exit_code = 0
     try:
-        with connect(os.environ["QUALITY_COLLECTOR_URL"]) as conn:
-            for repo in repos:
-                # One clone at a time, deleted before the next (node disk is tight).
-                with tempfile.TemporaryDirectory(prefix="hotspots-") as tmp:
-                    path = Path(tmp) / repo
-                    try:
-                        clone(f"https://github.com/{owner}/{repo}.git", path, env)
-                        result = measure_repo(path)
-                        store_hotspots(conn, repo, week, result.rows)
-                    except HotspotError as exc:
-                        print(f"error: {repo}: {exc}", file=sys.stderr)
-                        exit_code = 1
-                        continue
-                    except psycopg.OperationalError:
-                        raise
-                    except psycopg.Error as exc:
-                        print(f"error: {repo}: {db_error(exc)}", file=sys.stderr)
-                        exit_code = 1
-                        continue
-                print(_hotspots_line(repo, week, result))
-    except psycopg.Error as exc:
-        print(f"error: database error: {db_error(exc)}", file=sys.stderr)
-        return 1
+        for repo in repos:
+            # One clone at a time, deleted before the next (node disk is tight).
+            with tempfile.TemporaryDirectory(prefix="hotspots-") as tmp:
+                path = Path(tmp) / repo
+                try:
+                    clone(f"https://github.com/{owner}/{repo}.git", path, env)
+                    result = measure_repo(path)
+                except HotspotError as exc:
+                    print(f"error: {repo}: {exc}", file=sys.stderr)
+                    exit_code = 1
+                    continue
+            try:
+                conn = _store_reconnecting(url, conn, repo, week, result.rows)
+            except psycopg.OperationalError as exc:
+                print(
+                    f"error: database error while storing {repo}: {db_error(exc)}",
+                    file=sys.stderr,
+                )
+                return 1
+            except psycopg.Error as exc:
+                print(f"error: {repo}: {db_error(exc)}", file=sys.stderr)
+                exit_code = 1
+                continue
+            print(_hotspots_line(repo, week, result))
+    finally:
+        _close_quietly(conn)
     return exit_code
 
 
