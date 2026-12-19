@@ -48,6 +48,18 @@ _COLUMNS = (
     "raw",
 )
 
+# The report sections that hold a measurement. `ci`, `ratchet` and the identity keys are
+# filled even when nothing was measured.
+MEASURED_SECTIONS = (
+    "size",
+    "duplication",
+    "dead_code",
+    "complexity",
+    "cognitive",
+    "coverage",
+    "test_gap",
+)
+
 # Top-level report keys report_row reads as objects; each must be a JSON object or null.
 SECTIONS = (
     "ci",
@@ -110,6 +122,16 @@ def report_row(report: dict) -> dict[str, object]:
         "ratchet_violations": ratchet.get("violations"),
         "raw": report,
     }
+
+
+def has_measurement(report: dict) -> bool:
+    """True if the report measured anything; False when every measured section is null.
+
+    An empty checkout (a failed clone) produces such a report. Stored, it is a row of
+    null metrics on the dashboard, so neither `quality-report store` nor the collector
+    stores it.
+    """
+    return any(report.get(section) for section in MEASURED_SECTIONS)
 
 
 def db_error(exc: psycopg.Error) -> str:

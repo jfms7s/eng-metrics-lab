@@ -41,6 +41,7 @@ from quality_report.mutation import MutationParseError, build_summary
 from quality_report.store import (
     connect,
     db_error,
+    has_measurement,
     insert_mutation_run,
     insert_report,
     stored_mutation_refs,
@@ -112,6 +113,9 @@ def _check_trusted(repo: str, artifact: Artifact, report: dict | None = None) ->
         raise _Rejected("report names a different repository")
     if report.get("commit") != artifact.head_sha:
         raise _Rejected("report commit differs from the run's commit")
+    if not has_measurement(report):
+        # A run on an empty checkout (a failed clone): its row would be all nulls.
+        raise _Rejected("report has no measured metric")
 
 
 def _store_artifact(conn, session, owner: str, repo: str, artifact: Artifact) -> bool:

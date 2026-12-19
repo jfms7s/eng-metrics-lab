@@ -10,7 +10,7 @@ from psycopg.conninfo import make_conninfo
 from collector.migrate import migrate
 from quality_report import cli
 from quality_report.deadcode import KINDS
-from quality_report.store import connect, insert_report, report_row
+from quality_report.store import connect, has_measurement, insert_report, report_row
 
 SAMPLE = Path(__file__).parent / "fixtures" / "sample-report.json"
 
@@ -131,6 +131,53 @@ def test_report_row_all_sections_null():
     row = report_row(r)
     assert row["dup_percent"] is None and row["cc_over_by"] is None
     assert row["nloc"] is None and row["ratchet_result"] is None
+
+
+# What an empty checkout (a failed clone) produces: every metric section null.
+UNMEASURED = {
+    "size": None,
+    "duplication": None,
+    "dead_code": None,
+    "complexity": None,
+    "cognitive": None,
+    "coverage": None,
+    "test_gap": None,
+}
+
+
+def test_has_measurement_false_when_every_metric_is_null():
+    assert not has_measurement(json.loads(SAMPLE.read_text()) | UNMEASURED)
+
+
+def test_has_measurement_true_for_a_real_report():
+    assert has_measurement(json.loads(SAMPLE.read_text()))
+
+
+@pytest.mark.parametrize("section", sorted(UNMEASURED))
+def test_has_measurement_true_with_one_section(section):
+    sample = json.loads(SAMPLE.read_text())
+    r = sample | UNMEASURED | {section: sample[section]}
+    assert has_measurement(r)
+
+
+def test_has_measurement_ignores_thresholds_and_ratchet():
+    r = json.loads(SAMPLE.read_text()) | UNMEASURED
+    assert report_row(r)["ratchet_result"] is not None
+    assert not has_measurement(r)
+
+
+def test_store_refuses_unmeasured_report(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("QUALITY_DB_URL", "postgresql://u:secret@localhost:1/x")
+
+    def no_connect(url):
+        raise AssertionError("an unmeasured report must not reach the database")
+
+    monkeypatch.setattr(cli.store, "connect", no_connect)
+    path = tmp_path / "report.json"
+    path.write_text(json.dumps(json.loads(SAMPLE.read_text()) | UNMEASURED))
+    assert cli.main(["store", str(path)]) == 2
+    out = capsys.readouterr()
+    assert "no measured metric" in out.err and out.out == ""
 
 
 def test_store_requires_db_url(monkeypatch, capsys):

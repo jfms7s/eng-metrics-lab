@@ -43,6 +43,10 @@ Since 0.8.0:
 - **knip 6 reports are read.** knip 6's `--reporter json` has no top-level `files` list; an unused file is an `issues` row with its own non-empty `files` list. Earlier versions skipped such a report, so dead code read null. knip 5 reports count as before, and both give the same counts for the same code.
 - **cargo-machete `ignored` entries count as suppressed dead code.** A crate listed under `[package.metadata.cargo-machete] ignored` or `[workspace.metadata.cargo-machete] ignored` in a non-excluded `Cargo.toml` drops out of `unused_dependencies`; it now adds one to `dead_code.by_kind.suppressed`, as a `#[allow(dead_code)]` does. **`suppressed` and `dead_code.total` rise** in Rust repos that already use these lists (replica-sync: +2), so re-baseline `.quality-baseline.json` in the PR that bumps the image, and read a before/after across the bump as a step in the series.
 
+Since 0.8.1:
+
+- **A report with no measured metric is never stored.** A run on an empty checkout (a failed clone) leaves `size`, `duplication`, `dead_code`, `complexity`, `cognitive`, `coverage` and `test_gap` all null; stored, it was a row of null metrics on the dashboard. `quality-report store` now refuses such a report with exit code 2 (`report … has no measured metric (empty checkout?); not stored`) before connecting, and `quality-collector collect` rejects such an artifact with a warning, like a fork's, without failing the run. Measured numbers do not change.
+
 ## Hotspots (`quality-collector hotspots`)
 
 Run weekly by the homelab collector. For each repo in `QUALITY_HOTSPOT_REPOS` (comma-separated, owner `QUALITY_GITHUB_OWNER`) it makes a blob-less clone of the default branch with `GITHUB_TOKEN` (sent as an HTTP header, never in a URL or argument), then:
