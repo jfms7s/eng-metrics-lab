@@ -511,6 +511,27 @@ def test_report_commit_differing_from_run_commit_is_rejected(stored, report, cap
     assert "commit differs" in capsys.readouterr().err
 
 
+@responses.activate
+def test_report_with_no_measured_metric_is_rejected(stored, report, capsys):
+    empty = {
+        key: None
+        for key in (
+            "size",
+            "duplication",
+            "dead_code",
+            "complexity",
+            "cognitive",
+            "coverage",
+            "test_gap",
+        )
+    }
+    _one_artifact(artifact(1, 0.1), zip_bytes(report("c1") | empty))
+    s = collect(None, session(), OWNER, [REPO], since())
+    assert (s.inserted, s.rejected, s.failed) == (0, 1, 0)
+    assert not stored
+    assert "no measured metric" in capsys.readouterr().err
+
+
 @pytest.mark.usefixtures("main_env")
 @responses.activate
 def test_rejections_do_not_fail_the_run(report, capsys):

@@ -123,6 +123,13 @@ def _cmd_store(args: argparse.Namespace) -> int:
     except (OSError, ValueError) as exc:
         print(f"error: cannot read report {args.report}: {exc}", file=sys.stderr)
         return 2
+    if not store.has_measurement(report):
+        print(
+            f"error: report {args.report} has no measured metric (empty checkout?); "
+            "not stored",
+            file=sys.stderr,
+        )
+        return 2
     try:
         with store.connect(url) as conn:
             inserted = store.insert_report(conn, report)

@@ -25,13 +25,22 @@ def _art(id_=1, sha=None, repo_id=None, head_repo_id=None):
     return Artifact(id_, WHEN, False, "main", sha or f"c{id_}", repo_id, head_repo_id)
 
 
+def _measured(commit: str) -> dict:
+    """A report of REPO at `commit` with one measured section, so it is storable."""
+    return {
+        "repo": REPO,
+        "commit": commit,
+        "size": {"files": 1, "nloc": 1, "functions": 1},
+    }
+
+
 class _Rig:
     """Stubs the listing, download and insert seams of _collect_repo and records the calls."""
 
     def __init__(self, monkeypatch, artifacts):
         self.calls = []
         self.conn = _Conn()
-        self.download = lambda artifact_id: {"repo": REPO, "commit": f"c{artifact_id}"}
+        self.download = lambda artifact_id: _measured(f"c{artifact_id}")
         self.insert = lambda report: True
         monkeypatch.setattr(cmain, "list_report_artifacts", lambda *a: artifacts)
 
@@ -204,9 +213,7 @@ def test_type_error_during_insert_is_failed_without_status(monkeypatch, capsys):
 def test_unforeseen_error_fails_only_that_artifact(monkeypatch, capsys):
     rig = _Rig(monkeypatch, [_art(1), _art(2)])
     rig.download = lambda i: (
-        (_ for _ in ()).throw(RuntimeError("secret"))
-        if i == 1
-        else {"repo": REPO, "commit": "c2"}
+        (_ for _ in ()).throw(RuntimeError("secret")) if i == 1 else _measured("c2")
     )
     assert _counts(rig.run()) == (1, 0, 0, 1)
     assert capsys.readouterr().err == (
@@ -228,7 +235,7 @@ def test_mixed_outcomes_are_counted_in_listing_order(monkeypatch, capsys):
     def download(i):
         if i == 4:
             raise ValueError("x")
-        return {"repo": REPO, "commit": f"c{i}"}
+        return _measured(f"c{i}")
 
     rig.download = download
     assert _counts(rig.run()) == (1, 1, 1, 1)
