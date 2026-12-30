@@ -1,9 +1,10 @@
 name: release
-# Publishes ghcr.io/jfms7s/quality-report:X.Y.Z and :v0, which the quality-report action pulls by
-# default. Gates, all before the first push: tag equals the package version, the tagged commit is
-# on main, the full CI passes on it, the built image runs, X.Y.Z is not already published, and the
-# tag still points at the commit this run built. :v0 only moves forward: it follows X.Y.Z only
-# when it is the highest v0.*.* release tag. The workflow does not move any git tag: a tag ruleset
+# Publishes ghcr.io/jfms7s/quality-report:X.Y.Z, which the quality-report action of that release
+# pulls by default, and :v0. Gates, all before the first push: tag equals the package version, the
+# action's default image is that version, the tagged commit is on main, the full CI passes on it,
+# the built image runs, X.Y.Z is not already published, and the tag still points at the commit this
+# run built. :v0 only moves forward: it follows X.Y.Z only when it is the highest v0.*.* release
+# tag. The workflow does not move any git tag: a tag ruleset
 # limits creating, moving and deleting v* tags to admins, so pin the action to vX.Y.Z or a SHA.
 on:
   push:
@@ -33,6 +34,16 @@ jobs:
           version = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
           if not match or match[1] != version:
               raise SystemExit(f"tag {tag} does not match pyproject.toml version {version}")
+          PY
+      - name: Action image must match the package version
+        run: |
+          python3 - <<'PY'
+          import re, tomllib
+          version = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
+          image = f"ghcr.io/jfms7s/quality-report:{version}"
+          action = open("action/action.yml").read()
+          if not re.search(rf"^ +default: {re.escape(image)}$", action, re.M):
+              raise SystemExit(f"action/action.yml: the default image must be {image}")
           PY
       - name: Tagged commit must be on main
         run: |

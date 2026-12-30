@@ -17,11 +17,12 @@ jobs:
 
 Pin the action to a release tag (`vX.Y.Z`) or a commit SHA. There is no moving `v0` git tag:
 the release workflow no longer moves it, and the old `v0` tag stays at 0.6.0. The image the
-action runs still defaults to the moving `:v0` image tag; pass `image:` to pin that too.
+action runs defaults to the exact version the action ships with, so pinning the action pins
+the image too; pass `image:` to run another one.
 
 | Input | Default |
 | --- | --- |
-| `image` | `ghcr.io/jfms7s/quality-report:v0` |
+| `image` | `ghcr.io/jfms7s/quality-report:0.8.1` |
 | `artifact-name` | `quality-report` |
 | `require-tight` | `auto` |
 
