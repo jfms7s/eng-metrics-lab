@@ -1,3 +1,5 @@
+import pytest
+
 from quality_report.complexity import FunctionStat
 from quality_report.coverage import CoverageData, FileCoverage
 from quality_report.report import run
@@ -60,6 +62,24 @@ def test_nested_function_lines_excluded_from_outer():
     assert by_name["outer"].coverage == 1.0
     assert by_name["outer"].crap == 11.0
     assert by_name["outer.inner"].coverage == 0.0
+
+
+@pytest.mark.parametrize(("start", "end"), [(1, 10), (11, 20)])
+def test_nested_function_sharing_a_boundary_line_is_excluded_from_outer(start, end):
+    inner_lines = range(start, end + 1)
+    lines = {n: int(n not in inner_lines) for n in range(1, 21)}
+    data = _data({"a.py": FileCoverage(lines=lines)})
+    outer = FunctionStat("a.py", "outer", 11, 20, start=1, end=20)
+    inner = FunctionStat("a.py", "outer.inner", 3, 10, start=start, end=end)
+    scored, _, _ = score_functions([outer, inner], data)
+    assert {s.name: s.coverage for s in scored} == {"outer": 1.0, "outer.inner": 0.0}
+
+
+def test_uncovered_last_line_counts_against_the_function():
+    lines = {n: int(n != 20) for n in range(10, 21)}
+    data = _data({"a.py": FileCoverage(lines=lines)})
+    scored, _, _ = score_functions([_fn()], data)
+    assert scored[0].coverage == pytest.approx(10 / 11)
 
 
 def test_function_of_untested_language_is_not_counted():
