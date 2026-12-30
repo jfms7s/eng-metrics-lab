@@ -872,3 +872,71 @@ def test_interrupts_still_end_the_run(monkeypatch, stored, report, exc):
     _one_artifact(artifact(1, 0.1), zip_bytes(report("c1")))
     with pytest.raises(exc):
         collect(None, session(), OWNER, [REPO], since())
+
+
+# --- counts and limits ---
+
+
+@responses.activate
+def test_collect_counts_every_rejected_and_failed_artifact_and_goes_on(stored, report):
+    responses.add(
+        responses.GET,
+        LIST_URL,
+        json={
+            "artifacts": [
+                artifact(1, 0.1, repo_id=10, head_repo_id=99),
+                artifact(2, 0.2, repo_id=10, head_repo_id=99),
+                artifact(3, 0.3),
+                artifact(4, 0.4),
+                artifact(5, 0.5),
+            ]
+        },
+    )
+    responses.add(responses.GET, f"{LIST_URL}/3/zip", status=500)
+    responses.add(responses.GET, f"{LIST_URL}/4/zip", status=500)
+    add_zip(5, zip_bytes(report("c5")))
+    s = collect(None, session(), OWNER, [REPO], since())
+    assert (s.inserted, s.rejected, s.failed) == (1, 2, 2)
+    assert [commit for _, commit, _ in stored] == ["c5"]
+
+
+@responses.activate
+def test_download_of_exactly_the_size_caps_is_accepted(monkeypatch, report):
+    rep = report("c1")
+    body = zip_bytes(rep)
+    monkeypatch.setattr(cgithub, "MAX_DOWNLOAD_BYTES", len(body))
+    monkeypatch.setattr(cgithub, "MAX_REPORT_BYTES", len(json.dumps(rep)))
+    responses.add(
+        responses.GET,
+        f"{LIST_URL}/1/zip",
+        body=body,
+        headers={"Content-Length": str(len(body))},
+    )
+    assert download_report(session(), OWNER, REPO, 1) == rep
+
+
+@responses.activate
+def test_list_and_download_set_a_timeout_and_download_streams(report):
+    responses.add(responses.GET, LIST_URL, json={"artifacts": []})
+    add_zip(1, zip_bytes(report("c1")))
+    list_report_artifacts(session(), OWNER, REPO, since())
+    download_report(session(), OWNER, REPO, 1)
+    listing, download = (call.request.req_kwargs for call in responses.calls)
+    assert listing["timeout"] == cgithub.TIMEOUT
+    assert download["timeout"] == cgithub.TIMEOUT
+    assert download["stream"] is True
+
+
+@responses.activate
+def test_list_keeps_artifacts_created_exactly_at_since():
+    edge = datetime(2026, 1, 1, tzinfo=UTC)
+    page = [
+        {**artifact(i), "created_at": edge.strftime("%Y-%m-%dT%H:%M:%SZ")}
+        for i in range(cgithub.PER_PAGE)
+    ]
+    responses.add(responses.GET, LIST_URL, json={"artifacts": page})
+    responses.add(responses.GET, LIST_URL, json={"artifacts": []})
+    arts = list_report_artifacts(session(), OWNER, REPO, since=edge)
+    assert len(arts) == cgithub.PER_PAGE
+    # A page that reaches `since` is not "entirely older": the next one is still read.
+    assert len(responses.calls) == 2
