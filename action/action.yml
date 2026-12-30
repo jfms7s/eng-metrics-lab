@@ -3,7 +3,7 @@ description: Measure duplication, dead code and cyclomatic complexity, upload th
 inputs:
   image:
     description: quality-report container image to run
-    default: ghcr.io/jfms7s/quality-report:v0
+    default: ghcr.io/jfms7s/quality-report:0.8.1
   artifact-name:
     description: Name of the uploaded report artifact
     default: quality-report
